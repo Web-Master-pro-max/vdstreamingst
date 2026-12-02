@@ -1,5 +1,16 @@
 {
-  "axis": "LHPxSLa5Tc7sVx5aA15QdkdprWT8smbON1pXqtKf4K4HXmokoGqw3ohkyNq4qx9QMUkaTeNBKnEBunWeX",
-  "pitch": "jLdR9pzaskmxWAL4KeXfzATNfp4z8J0DgdDDzJKlwk64UFxgDbt87pyWu2qP7oqmszvPVFG",
-  "updatedAt": 1795107085021
+  "axis": "dCFXBL2OibgAGy0pM3DuLU3ETCRu1RPB18QMKfkkEtl9TY78NkMLJe2lT21yTiJRA10",
+  "pitch": "mnhnevb1CSWecBLv96KR7IvaBG4R3X03NvbJbPDTAGxd2lDzeGD1tECv1PForwABrZ4RL1g3jhLH7QUNP3rTMISifFRx",
+  "decoderConfig": {
+    "salt": "99738650c29f6003ee3ca9d6f16cc646",
+    "version": "rhoj5ipq",
+    "magic": [
+      51,
+      59,
+      74
+    ],
+    "blendMul": 83,
+    "blendAdd": 29
+  },
+  "updatedAt": 1796192820251
 }

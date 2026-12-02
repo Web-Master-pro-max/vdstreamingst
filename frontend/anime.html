@@ -1790,7 +1790,8 @@
     let currentPage = 1;
     let totalPages = 1;
     let currentTab = 'trending';
-    let activeAudio = localStorage.getItem('infinx_audio_pref') || 'SUB';
+    let activeAudio = localStorage.getItem('infinx_audio_pref')
+      || ((localStorage.getItem('infinx_preferred_audio_type') || '').toLowerCase() === 'dub' ? 'DUB' : 'SUB');
     let isLoadingCatalog = false;
     let catalogRequestId = 0;
     let catalogAbortController = null;
@@ -2212,7 +2213,8 @@
           backdropEl.src = topAnime.banner || topAnime.poster;
         }
 
-        const playUrl = `/watch?id=${topAnime.anilistId}&ep=1`;
+        const audioParam = activeAudio === 'DUB' ? '&type=dub' : '';
+        const playUrl = `/watch?id=${topAnime.anilistId}&ep=1${audioParam}`;
         if (playBtnEl) {
           playBtnEl.href = playUrl;
           playBtnEl.onclick = (e) => window.requireAuthPlay(e, playUrl);
@@ -2271,6 +2273,7 @@
         btn.addEventListener('click', () => {
           activeAudio = audioType;
           localStorage.setItem('infinx_audio_pref', activeAudio);
+          localStorage.setItem('infinx_preferred_audio_type', activeAudio === 'DUB' ? 'dub' : 'sub');
           audioBtns.forEach(b => {
             if (b.getAttribute('data-audio') === activeAudio) {
               b.className = 'audio-toggle-btn h-full px-2.5 rounded-md bg-secondary-container text-on-secondary-fixed font-label-sm text-label-sm font-bold transition-all';
@@ -2626,7 +2629,8 @@
         }
 
         animeGrid.innerHTML = list.map((item, idx) => {
-          const playUrl = `/watch?id=${item.anilistId}&ep=1`;
+          const audioParam = activeAudio === 'DUB' ? '&type=dub' : '';
+          const playUrl = `/watch?id=${item.anilistId}&ep=1${audioParam}`;
           const posterUrl = item.poster || 'Postes/spyfamS3p.jpg';
           const safeTitle = (item.title || '').replace(/'/g, "\\'");
           const safePoster = (item.poster || '').replace(/'/g, "\\'");

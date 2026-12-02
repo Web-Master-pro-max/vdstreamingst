@@ -1,9 +1,30 @@
 const express = require('express');
 const https = require('https');
 const http = require('http');
+const crypto = require('crypto');
 const router = express.Router();
 const lunarx = require('../services/lunarx');
 const { encryptStreamToken, decryptStreamToken } = require('../services/StreamSecurity');
+
+// Short-lived registry for Master M3U8 URLs so child playlists with 120s upstream JWTs can self-refresh seamlessly
+const masterRegistry = new Map();
+const MASTER_TTL_MS = 6 * 60 * 60 * 1000;
+
+function registerMasterPlaylist(url, referer, origin, isDub) {
+  const now = Date.now();
+  if (masterRegistry.size >= 2000) {
+    for (const [k, v] of masterRegistry.entries()) {
+      if (now - v.ts > MASTER_TTL_MS || masterRegistry.size >= 1800) {
+        masterRegistry.delete(k);
+      } else {
+        break;
+      }
+    }
+  }
+  const mid = crypto.randomBytes(8).toString('hex');
+  masterRegistry.set(mid, { url, r: referer, o: origin, d: isDub ? 1 : 0, ts: now });
+  return mid;
+}
 
 // 1. Get Trending & Seasonal Anime (Posters, Banners, Media Info)
 router.get('/trending', async (req, res) => {
@@ -224,24 +245,32 @@ function getUpstreamHeaders(targetUrl, reqReferer, reqOrigin) {
     origin = null;
   }
 
-  // 1. Flixcloud / Vividcdn / Matrixcdn / Fallencdn / Furrycdn / _v8 / _v7 / token=eyJ
+  // 1. Flixcloud / Vault CDNs / _v8 / _v7 / token=eyJ
   if (
     targetUrl.includes('flixcloud') ||
     targetUrl.includes('vividcdn') ||
     targetUrl.includes('fallencdn') ||
     targetUrl.includes('matrixcdn') ||
     targetUrl.includes('furrycdn') ||
+    targetUrl.includes('monsooncdn') ||
+    targetUrl.includes('quarrycdn') ||
+    targetUrl.includes('surgecdn') ||
+    targetUrl.includes('prismcdn') ||
     targetUrl.includes('/_v8/') ||
     targetUrl.includes('/_v7/') ||
     targetUrl.includes('token=eyJ')
   ) {
     referer = 'https://lunarx.to/';
     origin = 'https://lunarx.to';
+  } else if (targetUrl.includes('megavid') || targetUrl.includes('animex.one')) {
+    referer = (referer && (referer.includes('animex') || referer.includes('megavid'))) ? referer : 'https://animex.one/';
+    origin = 'https://animex.one';
   } else if (targetUrl.includes('dramahot') || targetUrl.includes('drama1.cfd') || targetUrl.includes('zokoanime')) {
     referer = 'https://zokoanime.video/';
     origin = 'https://zokoanime.video';
   } else if (
     targetUrl.includes('nexabloom') ||
+    targetUrl.includes('veloxcdn') ||
     targetUrl.includes('voyage') ||
     targetUrl.includes('megaplay') ||
     targetUrl.includes('horizon') ||
@@ -313,6 +342,66 @@ function resolvePlaylistUrl(relativeOrAbsolute, baseFullUrl, baseDirectoryUrl) {
   }
 }
 
+// Helper to read a full response stream into a Buffer
+function readStreamToBuffer(stream) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    stream.on('data', c => chunks.push(c));
+    stream.on('end', () => resolve(Buffer.concat(chunks)));
+    stream.on('error', reject);
+  });
+}
+
+// Helper to refresh an expired child playlist URL from its parent master playlist
+async function refreshChildPlaylistUrl(masterEntry, matchKey) {
+  if (!masterEntry || !masterEntry.url || !matchKey) return null;
+  try {
+    const mUp = getUpstreamHeaders(masterEntry.url, masterEntry.r, masterEntry.o);
+    const { res: mRes, finalUrl: mFinalUrl } = await fetchWithRedirects(masterEntry.url, mUp.headers);
+    if (mRes.statusCode !== 200) {
+      mRes.resume();
+      return null;
+    }
+    const mBody = (await readStreamToBuffer(mRes)).toString('utf8');
+    const mBase = mFinalUrl.substring(0, mFinalUrl.lastIndexOf('/') + 1);
+    const mLines = mBody.split('\n');
+
+    if (matchKey.startsWith('audio:')) {
+      const [, wantLang, wantName] = matchKey.split(':');
+      for (const raw of mLines) {
+        const line = raw.trim();
+        if (!line.startsWith('#EXT-X-MEDIA:TYPE=AUDIO') || !line.includes('URI="')) continue;
+        const lMatch = line.match(/LANGUAGE="([^"]+)"/i);
+        const nMatch = line.match(/NAME="([^"]+)"/i);
+        const lang = lMatch ? lMatch[1] : '';
+        const name = nMatch ? nMatch[1] : '';
+        if ((wantLang && lang === wantLang) || (wantName && name === wantName)) {
+          const uriM = line.match(/URI="([^"]+)"/);
+          if (uriM) return resolvePlaylistUrl(uriM[1], mFinalUrl, mBase);
+        }
+      }
+    } else if (matchKey.startsWith('video:')) {
+      const wantRes = matchKey.slice('video:'.length);
+      let firstVariant = null;
+      for (let i = 0; i < mLines.length; i++) {
+        const line = mLines[i].trim();
+        if (line.startsWith('#EXT-X-STREAM-INF:')) {
+          const next = (mLines[i + 1] || '').trim();
+          if (next && !next.startsWith('#')) {
+            const resolved = resolvePlaylistUrl(next, mFinalUrl, mBase);
+            if (!firstVariant) firstVariant = resolved;
+            if (wantRes && line.includes(wantRes)) return resolved;
+          }
+        }
+      }
+      return firstVariant;
+    }
+  } catch (e) {
+    console.warn('[Proxy M3U8] Failed to refresh child playlist from master:', e.message);
+  }
+  return null;
+}
+
 // 7. HLS M3U8 Playlist Stream Proxy (Stealth encrypted token or legacy query params)
 router.get(['/hls/live.m3u8', '/proxy/m3u8', '/proxy/playlist.m3u8'], async (req, res) => {
   try {
@@ -320,6 +409,8 @@ router.get(['/hls/live.m3u8', '/proxy/m3u8', '/proxy/playlist.m3u8'], async (req
     let reqRef = null;
     let reqOrig = null;
     let isDub = false;
+    let masterId = null;
+    let matchKey = null;
 
     if (req.query.t) {
       const tokenData = decryptStreamToken(req.query.t);
@@ -328,6 +419,8 @@ router.get(['/hls/live.m3u8', '/proxy/m3u8', '/proxy/playlist.m3u8'], async (req
         reqRef = tokenData.r || null;
         reqOrig = tokenData.o || null;
         isDub = tokenData.d === 1 || req.query.type === 'dub';
+        masterId = tokenData.mid || null;
+        matchKey = tokenData.mk || null;
       }
     }
 
@@ -364,13 +457,36 @@ router.get(['/hls/live.m3u8', '/proxy/m3u8', '/proxy/playlist.m3u8'], async (req
           fetchResult = retryResult;
           upstream.referer = altReferer;
           upstream.origin = altOrigin;
+        } else {
+          retryResult.res.resume();
         }
       } catch (retryErr) { }
+    }
+
+    // If short-lived 120s child playlist token expired (401/403/410), refresh it transparently from parent master
+    if ([401, 403, 410].includes(fetchResult.res.statusCode) && masterId && matchKey) {
+      const masterEntry = masterRegistry.get(masterId);
+      if (masterEntry) {
+        const refreshedChildUrl = await refreshChildPlaylistUrl(masterEntry, matchKey);
+        if (refreshedChildUrl && isSafeUpstreamUrl(refreshedChildUrl)) {
+          try {
+            fetchResult.res.resume();
+            const childUp = getUpstreamHeaders(refreshedChildUrl, masterEntry.r, masterEntry.o);
+            const refreshedRes = await fetchWithRedirects(refreshedChildUrl, childUp.headers);
+            if (refreshedRes.res.statusCode === 200) {
+              fetchResult = refreshedRes;
+              upstream.referer = childUp.referer;
+              upstream.origin = childUp.origin;
+            }
+          } catch (refreshErr) { }
+        }
+      }
     }
 
     const { res: upstreamRes, finalUrl } = fetchResult;
 
     if (upstreamRes.statusCode !== 200) {
+      upstreamRes.resume();
       return res.status(upstreamRes.statusCode).send(`Stream upstream returned ${upstreamRes.statusCode}`);
     }
 
@@ -378,7 +494,8 @@ router.get(['/hls/live.m3u8', '/proxy/m3u8', '/proxy/playlist.m3u8'], async (req
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Headers', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
-    res.setHeader('Cache-Control', 'public, max-age=60');
+    // Never cache playlists on Vercel Edge or browser because child playlist JWTs expire in ~120s
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
 
     let body = '';
     upstreamRes.on('data', chunk => body += chunk);
@@ -392,6 +509,7 @@ router.get(['/hls/live.m3u8', '/proxy/m3u8', '/proxy/playlist.m3u8'], async (req
 
       // Handle Master Playlists (#EXT-X-STREAM-INF)
       if (body.includes('#EXT-X-STREAM-INF')) {
+        const mid = registerMasterPlaylist(finalUrl, upstream.referer, upstream.origin, isDub);
         const headerLines = [];
         const audioMediaLines = [];
         const variantPairs = [];
@@ -408,12 +526,15 @@ router.get(['/hls/live.m3u8', '/proxy/m3u8', '/proxy/playlist.m3u8'], async (req
             variantPairs.push({ inf: curInf, uri: fullUri });
             curInf = null;
           } else if (trimmed.startsWith('#EXT-X-MEDIA:TYPE=AUDIO')) {
+            const lMatch = trimmed.match(/LANGUAGE="([^"]+)"/i);
+            const nMatch = trimmed.match(/NAME="([^"]+)"/i);
+            const mk = `audio:${lMatch ? lMatch[1] : ''}:${nMatch ? nMatch[1] : ''}`;
             // Rewrite URI="..." in audio lines
             if (trimmed.includes('URI="')) {
               trimmed = trimmed.replace(/URI="([^"]+)"/g, (m, uri) => {
                 const fullUri = resolvePlaylistUrl(uri, finalUrl, baseUrl);
                 const up = getUpstreamHeaders(fullUri, upstream.referer, upstream.origin);
-                const token = encryptStreamToken({ u: fullUri, r: up.referer, o: up.origin, d: isDub ? 1 : 0 });
+                const token = encryptStreamToken({ u: fullUri, r: up.referer, o: up.origin, d: isDub ? 1 : 0, mid, mk });
                 if (fullUri.includes('.m3u8') || fullUri.includes('manifest') || fullUri.includes('playlist')) {
                   return `URI="${proxyBase}/api/stream/hls/live.m3u8?t=${token}"`;
                 }
@@ -541,7 +662,8 @@ router.get(['/hls/live.m3u8', '/proxy/m3u8', '/proxy/playlist.m3u8'], async (req
         const outputLines = [...headerLines, ...orderedAudioLines];
         for (const v of finalVariants) {
           const up = getUpstreamHeaders(v.uri, upstream.referer, upstream.origin);
-          const token = encryptStreamToken({ u: v.uri, r: up.referer, o: up.origin, d: isDub ? 1 : 0 });
+          const resTag = v.inf.match(/RESOLUTION=(\d+x\d+)/i)?.[1] || '';
+          const token = encryptStreamToken({ u: v.uri, r: up.referer, o: up.origin, d: isDub ? 1 : 0, mid, mk: `video:${resTag}` });
           outputLines.push(v.inf);
           outputLines.push(`${proxyBase}/api/stream/hls/live.m3u8?t=${token}`);
         }
@@ -549,9 +671,26 @@ router.get(['/hls/live.m3u8', '/proxy/m3u8', '/proxy/playlist.m3u8'], async (req
         return res.send(outputLines.join('\n'));
       }
 
-      // Check if this media playlist uses a dedicated CDN edge vault (e.g. vault-*.surgecdn.top, vault-*.prismcdn.top, vault-*.vividcdn.top)
-      const cdnVaultMatch = body.match(/https:\/\/([a-zA-Z0-9-]+\.(?:surgecdn|prismcdn|playercdn|matrixcdn|fallencdn|vividcdn|furrycdn)\.[a-zA-Z0-9]+)/);
-      const cdnVaultHost = cdnVaultMatch ? cdnVaultMatch[1] : null;
+      // Dynamically detect any CDN edge vault hostname from segment URLs in this playlist
+      // (handles monsooncdn.space, quarrycdn.space, surgecdn.top, prismcdn.top, vividcdn.top, or any future CDN)
+      const finalHost = (() => { try { return new URL(finalUrl).hostname; } catch { return ''; } })();
+      let cdnVaultHost = null;
+      for (const rawLine of lines) {
+        const segTrimmed = rawLine.trim();
+        if (!segTrimmed || segTrimmed.startsWith('#')) continue;
+        const resolvedSeg = resolvePlaylistUrl(segTrimmed, finalUrl, baseUrl);
+        try {
+          const segHost = new URL(resolvedSeg).hostname;
+          if (segHost && segHost !== finalHost && !segHost.includes('flixcloud.cc')) {
+            cdnVaultHost = segHost;
+            break;
+          }
+        } catch (e) { }
+      }
+      if (!cdnVaultHost) {
+        const vaultPatternMatch = body.match(/https:\/\/(vault-[a-zA-Z0-9.-]+)/i);
+        if (vaultPatternMatch) cdnVaultHost = vaultPatternMatch[1];
+      }
 
       // Handle Media Playlists (segments)
       const rewritten = lines.map(line => {
@@ -573,12 +712,15 @@ router.get(['/hls/live.m3u8', '/proxy/m3u8', '/proxy/playlist.m3u8'], async (req
           if (trimmed.includes('URI="')) {
             return trimmed.replace(/URI="([^"]+)"/g, (m, uri) => {
               let fullUri = resolvePlaylistUrl(uri, finalUrl, baseUrl);
+              const isKeyUri = fullUri.includes('key.bin') || fullUri.endsWith('.bin') || fullUri.includes('/key');
               // Route key.bin to the media CDN edge vault to avoid Cloudflare datacenter bot challenges
-              if (cdnVaultHost && (fullUri.includes('key.bin') || fullUri.endsWith('.bin')) && fullUri.includes('flixcloud.cc')) {
+              if (cdnVaultHost && isKeyUri && fullUri.includes('flixcloud.cc')) {
                 fullUri = fullUri.replace(/[a-zA-Z0-9-]+\.flixcloud\.cc/, cdnVaultHost);
               }
               const up = getUpstreamHeaders(fullUri, upstream.referer, upstream.origin);
-              const token = encryptStreamToken({ u: fullUri, r: up.referer, o: up.origin, d: isDub ? 1 : 0 });
+              const tokenPayload = { u: fullUri, r: up.referer, o: up.origin, d: isDub ? 1 : 0 };
+              if (isKeyUri && cdnVaultHost) tokenPayload.v = cdnVaultHost;
+              const token = encryptStreamToken(tokenPayload);
               if (fullUri.includes('.m3u8') || fullUri.includes('manifest') || fullUri.includes('playlist')) {
                 return `URI="${proxyBase}/api/stream/hls/live.m3u8?t=${token}"`;
               }
@@ -612,6 +754,7 @@ router.get(['/hls/segment.ts', '/proxy/segment'], async (req, res) => {
     let targetUrl = null;
     let reqRef = null;
     let reqOrig = null;
+    let tokenVaultHost = null;
 
     if (req.query.t) {
       const tokenData = decryptStreamToken(req.query.t);
@@ -619,6 +762,7 @@ router.get(['/hls/segment.ts', '/proxy/segment'], async (req, res) => {
         targetUrl = tokenData.u;
         reqRef = tokenData.r || null;
         reqOrig = tokenData.o || null;
+        tokenVaultHost = tokenData.v || null;
       }
     }
 
@@ -636,16 +780,25 @@ router.get(['/hls/segment.ts', '/proxy/segment'], async (req, res) => {
       return res.status(403).send('Forbidden: Prohibited upstream target');
     }
 
+    const isKeyRequest = targetUrl.includes('key.bin') || targetUrl.endsWith('.bin') || targetUrl.includes('/key');
     const { referer, origin, headers } = getUpstreamHeaders(targetUrl, reqRef, reqOrig);
-    if (req.headers.range) {
+    if (req.headers.range && !isKeyRequest) {
       headers['Range'] = req.headers.range;
     }
 
-    let fetchResult = await fetchWithRedirects(targetUrl, headers);
-    if (fetchResult.res.statusCode === 403) {
-      // 1. If key.bin on flixcloud.cc failed with 403 (Cloudflare datacenter challenge), try known CDN vaults
-      if (targetUrl.includes('flixcloud.cc') && (targetUrl.includes('key.bin') || targetUrl.endsWith('.bin'))) {
-        const vaultHosts = [
+    // For AES-128 key.bin requests, strictly verify we got a valid 16-byte binary key (not a 403/200 Cloudflare HTML challenge)
+    if (isKeyRequest) {
+      const candidateUrls = [targetUrl];
+      if (tokenVaultHost && targetUrl.includes('flixcloud.cc')) {
+        candidateUrls.push(targetUrl.replace(/[a-zA-Z0-9-]+\.flixcloud\.cc/, tokenVaultHost));
+      }
+      if (targetUrl.includes('flixcloud.cc') || targetUrl.includes('vault-')) {
+        const knownVaults = [
+          'vault-94.monsooncdn.space',
+          'vault-94.quarrycdn.space',
+          'vault-93.monsooncdn.space',
+          'vault-92.monsooncdn.space',
+          'vault-91.monsooncdn.space',
           'vault-92.vividcdn.top',
           'vault-91.vividcdn.top',
           'vault-93.vividcdn.top',
@@ -655,36 +808,70 @@ router.get(['/hls/segment.ts', '/proxy/segment'], async (req, res) => {
           'vault-91.surgecdn.top',
           'vault-93.surgecdn.top'
         ];
-        for (const vHost of vaultHosts) {
-          const altTarget = targetUrl.replace(/[a-zA-Z0-9-]+\.flixcloud\.cc/, vHost);
-          try {
-            const vaultResult = await fetchWithRedirects(altTarget, headers);
-            if (vaultResult.res.statusCode === 200) {
-              fetchResult = vaultResult;
-              targetUrl = altTarget;
-              break;
-            }
-          } catch (e) { }
+        for (const vHost of knownVaults) {
+          const rewritten = targetUrl.replace(/[a-zA-Z0-9-]+\.(?:flixcloud\.cc|[a-zA-Z0-9-]+\.(?:space|top|lol|xyz|net))/, vHost);
+          if (!candidateUrls.includes(rewritten)) candidateUrls.push(rewritten);
         }
       }
 
-      // 2. Alternate referer retry
-      if (fetchResult.res.statusCode === 403) {
-        const altReferer = (referer === 'https://lunarx.to/' || referer === 'https://lunarx.to') ? 'https://megaplay.buzz/' : 'https://lunarx.to/';
-        const altOrigin = (origin === 'https://lunarx.to' || origin === 'https://lunarx.to/') ? 'https://megaplay.buzz' : 'https://lunarx.to';
-        console.warn(`[Proxy Segment] Upstream 403 for segment, retrying with alternate referer ${altReferer}...`);
-        const retryHeaders = {
-          ...headers,
-          'Referer': altReferer,
-          'Origin': altOrigin
-        };
-        try {
-          const retryResult = await fetchWithRedirects(targetUrl, retryHeaders);
-          if (retryResult.res.statusCode === 200 || retryResult.res.statusCode === 206) {
-            fetchResult = retryResult;
-          }
-        } catch (retryErr) { }
+      const headerVariants = [
+        headers,
+        { ...headers, 'Referer': 'https://lunarx.cz/', 'Origin': 'https://lunarx.cz' },
+        { ...headers, 'Referer': 'https://megaplay.buzz/', 'Origin': 'https://megaplay.buzz' }
+      ];
+
+      let keyBuf = null;
+      for (const cUrl of candidateUrls) {
+        if (!isSafeUpstreamUrl(cUrl)) continue;
+        for (const hSet of headerVariants) {
+          try {
+            const { res: kRes } = await fetchWithRedirects(cUrl, hSet);
+            if (kRes.statusCode === 200) {
+              const buf = await readStreamToBuffer(kRes);
+              if (buf.length === 16) {
+                keyBuf = buf;
+                break;
+              }
+            } else {
+              kRes.resume();
+            }
+          } catch (e) { }
+        }
+        if (keyBuf) break;
       }
+
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Headers', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+
+      if (!keyBuf) {
+        res.setHeader('Cache-Control', 'no-store');
+        return res.status(502).send('Failed to fetch valid encryption key');
+      }
+
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Content-Length', '16');
+      return res.status(200).send(keyBuf);
+    }
+
+    let fetchResult = await fetchWithRedirects(targetUrl, headers);
+    if (fetchResult.res.statusCode === 403) {
+      fetchResult.res.resume();
+      const altReferer = (referer === 'https://lunarx.to/' || referer === 'https://lunarx.to') ? 'https://megaplay.buzz/' : 'https://lunarx.to/';
+      const altOrigin = (origin === 'https://lunarx.to' || origin === 'https://lunarx.to/') ? 'https://megaplay.buzz' : 'https://lunarx.to';
+      console.warn(`[Proxy Segment] Upstream 403 for segment, retrying with alternate referer ${altReferer}...`);
+      const retryHeaders = {
+        ...headers,
+        'Referer': altReferer,
+        'Origin': altOrigin
+      };
+      try {
+        const retryResult = await fetchWithRedirects(targetUrl, retryHeaders);
+        if (retryResult.res.statusCode === 200 || retryResult.res.statusCode === 206) {
+          fetchResult = retryResult;
+        }
+      } catch (retryErr) { }
     }
 
     const { res: upstreamRes } = fetchResult;
@@ -692,14 +879,16 @@ router.get(['/hls/segment.ts', '/proxy/segment'], async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Headers', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
-    res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
+    if (upstreamRes.statusCode >= 200 && upstreamRes.statusCode < 300) {
+      res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
+    } else {
+      res.setHeader('Cache-Control', 'no-store');
+    }
 
     res.status(upstreamRes.statusCode);
 
     let contentType = upstreamRes.headers['content-type'] || 'video/mp2t';
-    if (targetUrl.includes('key.bin') || targetUrl.endsWith('.bin') || targetUrl.includes('/key')) {
-      contentType = 'application/octet-stream';
-    } else if (contentType.includes('image/') || contentType.includes('application/octet-stream') || !contentType) {
+    if (contentType.includes('image/') || contentType.includes('application/octet-stream') || !contentType) {
       contentType = 'video/mp2t';
     }
     res.setHeader('Content-Type', contentType);
@@ -817,7 +1006,9 @@ router.get(['/hls/sub.vtt', '/proxy/subtitle'], async (req, res) => {
       if (rawBody.includes('[Script Info]') || rawBody.includes('Dialogue:')) {
         finalVtt = convertAssToVtt(rawBody);
       } else if (!rawBody.trim().startsWith('WEBVTT')) {
-        finalVtt = `WEBVTT\n\n${rawBody.trim()}`;
+        // Normalize SRT timestamps (00:01:23,456 -> 00:01:23.456) for WebVTT compatibility
+        const normalizedSrt = rawBody.trim().replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
+        finalVtt = `WEBVTT\n\n${normalizedSrt}`;
       }
 
       res.setHeader('Content-Type', 'text/vtt; charset=utf-8');

@@ -126,7 +126,9 @@ def main():
                     # 3. Update status to FAILED
                     send_webhook_status(episode_id, "FAILED", error_msg=str(ex))
             
-        except (redis.exceptions.ConnectionError, redis.exceptions.ConnectionResetError):
+        except redis.exceptions.TimeoutError:
+            pass # Ignore normal blocking pop socket timeouts
+        except (redis.exceptions.ConnectionError, ConnectionResetError):
             print("⚠️ Redis connection lost. Reconnecting...")
             time.sleep(3)
             reconnected = False
@@ -143,8 +145,6 @@ def main():
                     reconnected = True
                 except Exception:
                     time.sleep(5)
-        except redis.exceptions.TimeoutError:
-            pass # Ignore normal blocking pop socket timeouts
         except Exception as e:
             if "Timeout reading from socket" not in str(e):
                 print(f"⚠️ Worker main loop warning: {e}")

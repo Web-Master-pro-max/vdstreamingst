@@ -44,19 +44,21 @@ server.listen(PORT, async () => {
       assert(typeof stream.streamUrl === 'string' && stream.streamUrl.includes('/api/stream/hls/live.m3u8'), `Anime #${anilistId} valid streamUrl`);
     }
 
-    // Test 3: Master playlist audio tag rewrites for Dub
+    // Test 3: Master playlist audio tag rewrites for Dub (3rdprovider multi-audio)
     console.log('\n--- Test 3: Master Playlist Audio Tags ---');
-    const opStream = await lunarx.getStream(1735, 1, 'yuki', 'dub');
+    const opStream = await lunarx.getStream(1735, 1, '3rdprovider', 'dub');
     const masterRes = await fetch(`http://localhost:${PORT}${opStream.streamUrl}`);
     assert(masterRes.status === 200, 'Master playlist returned 200 OK');
+    assert((masterRes.headers.get('cache-control') || '').includes('no-store'), 'Master playlist disables edge caching (no-store)');
     const masterText = await masterRes.text();
     const lines = masterText.split('\n');
 
     const audioLines = lines.filter(l => l.startsWith('#EXT-X-MEDIA:TYPE=AUDIO'));
     assert(audioLines.length >= 2, 'Found at least 2 audio tracks in master playlist');
-    assert(audioLines[0].includes('LANGUAGE="eng"'), 'English audio track is strictly INDEX 0 in master playlist');
-    assert(audioLines[0].includes('DEFAULT=YES'), 'English audio marked DEFAULT=YES');
-    assert(audioLines[0].includes('AUTOSELECT=YES'), 'English audio marked AUTOSELECT=YES');
+    const engLine = audioLines[0];
+    assert(engLine.includes('LANGUAGE="eng"'), 'English audio track is strictly INDEX 0 in master playlist');
+    assert(engLine.includes('DEFAULT=YES'), 'English audio marked DEFAULT=YES');
+    assert(engLine.includes('AUTOSELECT=YES'), 'English audio marked AUTOSELECT=YES');
 
     const jpnLine = audioLines.find(l => l.includes('LANGUAGE="jpn"'));
     assert(!!jpnLine, 'Found Japanese audio track in master playlist');
@@ -67,7 +69,7 @@ server.listen(PORT, async () => {
     console.log('\n--- Test 4: Audio Playlist & Segment Proxy ---');
     const audioUriMatch = engLine.match(/URI="([^"]+)"/);
     assert(!!audioUriMatch, 'Extracted English Audio URI');
-    const audioPlaylistUrl = audioUriMatch[1];
+    const audioPlaylistUrl = `http://localhost:${PORT}${audioUriMatch[1]}`;
     const audioRes = await fetch(audioPlaylistUrl);
     assert(audioRes.status === 200, 'Audio playlist returned 200 OK');
     const audioText = await audioRes.text();
@@ -77,19 +79,28 @@ server.listen(PORT, async () => {
     // Fetch key
     const keyMatch = audioText.match(/#EXT-X-KEY:METHOD=AES-128,URI="([^"]+)"/);
     assert(!!keyMatch, 'Extracted Audio Key URI');
-    const keyRes = await fetch(keyMatch[1]);
+    const keyRes = await fetch(`http://localhost:${PORT}${keyMatch[1]}`);
     assert(keyRes.status === 200, 'Audio Key returned 200 OK');
     assert(keyRes.headers.get('content-type') === 'application/octet-stream', 'Audio Key Content-Type is application/octet-stream');
     const keyBuf = await keyRes.arrayBuffer();
     assert(keyBuf.byteLength === 16, 'Audio Key is exactly 16 bytes');
 
     // Fetch first audio segment
-    const firstAudioSegUrl = audioText.split('\n').find(l => l.startsWith(`http://localhost:${PORT}`));
-    assert(!!firstAudioSegUrl, 'Found first audio segment URL');
-    const segRes = await fetch(firstAudioSegUrl);
+    const firstAudioSegPath = audioText.split('\n').find(l => l.trim().startsWith('/api/stream/hls/segment.ts'));
+    assert(!!firstAudioSegPath, 'Found first audio segment URL');
+    const segRes = await fetch(`http://localhost:${PORT}${firstAudioSegPath.trim()}`);
     assert(segRes.status === 200, 'Audio Segment returned 200 OK');
     const segBuf = await segRes.arrayBuffer();
     assert(segBuf.byteLength > 1000, `Audio Segment has valid size: ${segBuf.byteLength} bytes`);
+
+    // Test 4b: Alternate dub providers (yuki & nero)
+    console.log('\n--- Test 4b: Alternate Dub Providers (yuki & nero) ---');
+    for (const altHost of ['yuki', 'nero']) {
+      const altStream = await lunarx.getStream(21, 1, altHost, 'dub');
+      assert(altStream.success === true && altStream.host === altHost, `One Piece dub via ${altHost} succeeded`);
+      const altMasterRes = await fetch(`http://localhost:${PORT}${altStream.streamUrl}`);
+      assert(altMasterRes.status === 200, `${altHost} master playlist returned 200 OK`);
+    }
 
     // Test 5: Fallback behavior on anime without dub
     console.log('\n--- Test 5: Non-Dubbed Anime Fallback ---');

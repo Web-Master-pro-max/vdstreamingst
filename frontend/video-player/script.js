@@ -856,9 +856,15 @@ document.addEventListener('DOMContentLoaded', async function () {
               localStorage.setItem('infinx_preferred_audio_type', 'sub');
               updateAudioOptions();
             }
-            const hostParam = (currentAudioType === 'dub') ? '3rdprovider' : target.host;
-            const sRes = await fetch(`${API_BASE}/lunarx/stream/${currentEpisode.anilistId}/${epNumVal}?host=${hostParam}&type=${currentAudioType}`);
-            if (sRes.ok) {
+            const hostParam = target.host || ((currentAudioType === 'dub') ? '3rdprovider' : 'zuna');
+            let sRes = await fetch(`${API_BASE}/lunarx/stream/${currentEpisode.anilistId}/${epNumVal}?host=${hostParam}&type=${currentAudioType}`);
+            if (!sRes.ok && currentAudioType === 'dub') {
+              try {
+                const altHost = hostParam === 'yuki' ? '3rdprovider' : 'yuki';
+                sRes = await fetch(`${API_BASE}/lunarx/stream/${currentEpisode.anilistId}/${epNumVal}?host=${altHost}&type=dub`);
+              } catch (retryE) { }
+            }
+            if (sRes && sRes.ok) {
               const sData = await sRes.json();
               if (sData.streamUrl) {
                 target.url = sData.streamUrl;
@@ -1105,11 +1111,22 @@ document.addEventListener('DOMContentLoaded', async function () {
         const hostParam = (currentAudioType === 'dub') ? '3rdprovider' : (currentEpisode?.servers?.find(s => s.id === activeServerId)?.host || 'zuna');
 
         try {
-          const sRes = await fetch(`${API_BASE}/lunarx/stream/${currentEpisode?.anilistId || lunarId}/${targetEpNum}?host=${hostParam}&type=${currentAudioType}`);
-          if (sRes.ok) {
+          let sRes = await fetch(`${API_BASE}/lunarx/stream/${currentEpisode?.anilistId || lunarId}/${targetEpNum}?host=${hostParam}&type=${currentAudioType}`);
+          if (!sRes.ok && currentAudioType === 'dub') {
+            try {
+              sRes = await fetch(`${API_BASE}/lunarx/stream/${currentEpisode?.anilistId || lunarId}/${targetEpNum}?host=yuki&type=dub`);
+            } catch (retryE) { }
+          }
+          if (sRes && sRes.ok) {
             const sData = await sRes.json();
             if (sData.streamUrl) {
               streamUrl = sData.streamUrl;
+              if (sData.isFallbackSub && currentAudioType === 'dub') {
+                currentAudioType = 'sub';
+                activeServerId = 'server-1';
+                updateAudioOptions();
+                showPlayerToast('English Dub not available for this episode. Playing Japanese Sub.');
+              }
               if (Array.isArray(sData.chapters) && sData.chapters.length > 0 && currentEpisode) {
                 currentEpisode.chapters = sData.chapters;
               }
@@ -1562,15 +1579,19 @@ document.addEventListener('DOMContentLoaded', async function () {
             }
           }
 
-          if (data.details === Hls.ErrorDetails.FRAG_LOAD_ERROR) {
+          if (
+            data.details === Hls.ErrorDetails.FRAG_LOAD_ERROR ||
+            data.details === Hls.ErrorDetails.KEY_LOAD_ERROR ||
+            data.details === Hls.ErrorDetails.AUDIO_TRACK_LOAD_ERROR
+          ) {
             const statusCode = (data.response && data.response.code) ? data.response.code : 0;
             if (statusCode === 403 || statusCode === 404 || statusCode === 502) {
               if (window._hlsFragFailCount === undefined) window._hlsFragFailCount = 0;
               window._hlsFragFailCount++;
-              console.warn(`[HLS] Fragment load error (${statusCode}), count: ${window._hlsFragFailCount}`);
+              console.warn(`[HLS] ${data.details} (${statusCode}), count: ${window._hlsFragFailCount}`);
               if (window._hlsFragFailCount >= 3) {
                 window._hlsFragFailCount = 0;
-                console.warn('[HLS] Multiple segment load errors (403/404), triggering auto fallback...');
+                console.warn('[HLS] Multiple load errors (403/404/502), triggering auto fallback...');
                 showPlayerLoader('Switching Server...', 'Stream segment error, auto-connecting to backup server...');
                 hls.destroy();
                 autoFallbackNextServer();
