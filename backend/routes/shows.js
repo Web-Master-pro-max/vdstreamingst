@@ -2,7 +2,7 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const { PrismaClient } = require('@prisma/client');
-const { getUploadsDir } = require('../s3');
+const { getAllUploadRoots } = require('../s3');
 
 const router = express.Router();
 const prisma = new PrismaClient();
@@ -507,10 +507,10 @@ router.get('/episodes/:id', async (req, res) => {
     // Auto-heal: If videoUrl is not set or status is not COMPLETED, check if master.m3u8 is already on disk
     if (!episode.videoUrl || episode.transcodeStatus !== 'COMPLETED') {
       try {
-        const uploadsDir = getUploadsDir();
+        const uploadRoots = getAllUploadRoots();
         const cleanKey = `videos/show_${episode.showId}/ep_${episode.id}`;
-        const localMaster = path.join(uploadsDir, cleanKey, 'master.m3u8');
-        if (fs.existsSync(localMaster)) {
+        const hasMaster = uploadRoots.some(root => fs.existsSync(path.join(root, cleanKey, 'master.m3u8')));
+        if (hasMaster) {
           const resolvedUrl = `/uploads/${cleanKey}/master.m3u8`;
           episode.videoUrl = resolvedUrl;
           episode.transcodeStatus = 'COMPLETED';

@@ -1,6 +1,26 @@
 {
   "1": [
     {
+      "id": "lunar-101021-1",
+      "userId": 1,
+      "isLunar": true,
+      "lunarId": "101021",
+      "episodeId": "lunar-101021-1",
+      "episodeNumber": 1,
+      "episodeTitle": "Episode 1",
+      "showTitle": "Tsun M!: Gyutto Shibatte Shidoushite THE ANIMATION",
+      "poster": {
+        "color": "#0d78a1",
+        "extraLarge": "https://vault.lunarx.cz/cdn/admin/anime/anilist/cover/large/bx101021-Aos9u0966UQA.jpg",
+        "large": "https://vault.lunarx.cz/cdn/admin/anime/anilist/cover/medium/bx101021-Aos9u0966UQA.jpg",
+        "medium": "https://vault.lunarx.cz/cdn/admin/anime/anilist/cover/small/bx101021-Aos9u0966UQA.jpg"
+      },
+      "banner": "",
+      "progress": 975,
+      "duration": 1529,
+      "watchedAt": "2026-12-02T14:07:46.204Z"
+    },
+    {
       "id": "lunar-159042-1",
       "userId": 1,
       "isLunar": true,

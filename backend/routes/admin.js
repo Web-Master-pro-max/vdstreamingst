@@ -3,7 +3,14 @@ const multer = require('multer');
 const fs = require('fs');
 const path = require('path');
 const { PrismaClient } = require('@prisma/client');
-const { uploadToS3, getUploadsDir } = require('../s3');
+const {
+  uploadToS3,
+  getUploadsDir,
+  getAllUploadRoots,
+  registerExtraStoragePath,
+  normalizePlatformPath,
+  moveFileSafe,
+} = require('../s3');
 const { authenticate, requireAdmin } = require('../middleware/auth');
 const transcodeQueueManager = require('../services/TranscodeQueueManager');
 const redis = require('../redis');
@@ -11,7 +18,17 @@ const redis = require('../redis');
 const router = express.Router();
 const prisma = new PrismaClient();
 
-const uploadsDir = getUploadsDir();
+function sanitizeFileName(name, fallback = 'file') {
+  const cleaned = (name || fallback).replace(/[^a-zA-Z0-9._-]/g, '_');
+  return cleaned.length > 120 ? cleaned.slice(-120) : cleaned;
+}
+
+function safeUnlink(filePath) {
+  if (!filePath) return;
+  try {
+    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+  } catch (e) { }
+}
 
 // Multer config for image and video files (posters/banners) - in-memory
 const imageUpload = multer({
@@ -74,17 +91,17 @@ router.post('/shows', authenticate, requireAdmin, imageUpload.fields([{ name: 'p
       return res.status(400).json({ error: 'Poster image file is required.' });
     }
 
-    // Upload poster to S3
+    // Upload poster to S3/local
     const posterFile = req.files['poster'][0];
-    const posterKey = `posters/${Date.now()}-${posterFile.originalname}`;
-    console.log(`Uploading poster: ${posterKey} to S3...`);
+    const posterKey = `posters/${Date.now()}-${sanitizeFileName(posterFile.originalname, 'poster.jpg')}`;
+    console.log(`Uploading poster: ${posterKey}...`);
     const posterUrl = await uploadToS3(posterKey, posterFile.buffer, posterFile.mimetype);
 
-    // Upload banner to S3 if exists
+    // Upload banner to S3/local if exists
     let bannerUrl = null;
     if (req.files['banner']) {
       const bannerFile = req.files['banner'][0];
-      const bannerKey = `banners/${Date.now()}-${bannerFile.originalname}`;
+      const bannerKey = `banners/${Date.now()}-${sanitizeFileName(bannerFile.originalname, 'banner.jpg')}`;
       bannerUrl = await uploadToS3(bannerKey, bannerFile.buffer, bannerFile.mimetype);
     }
 
@@ -142,20 +159,26 @@ router.post('/shows', authenticate, requireAdmin, imageUpload.fields([{ name: 'p
 });
 
 const episodeUploadHandler = async (req, res) => {
+  const uploadedFilePath = req.file ? req.file.path : null;
   try {
-    const showId = parseInt(req.params.id || req.body.showId);
+    const showId = parseInt(req.params.id || req.body.showId, 10);
     const { title, episodeNumber, description, duration, storageType, localStoragePath } = req.body;
+    const cleanTitle = title ? String(title).trim().slice(0, 190) : '';
+    const parsedEpNum = parseInt(episodeNumber, 10);
 
-    if (!showId) {
-      return res.status(400).json({ error: 'Show ID is required.' });
+    if (!showId || isNaN(showId)) {
+      safeUnlink(uploadedFilePath);
+      return res.status(400).json({ error: 'Valid Show ID is required.' });
     }
 
-    if (!title || !episodeNumber) {
-      return res.status(400).json({ error: 'Title and episode number are required.' });
+    if (!cleanTitle || isNaN(parsedEpNum) || parsedEpNum < 1) {
+      safeUnlink(uploadedFilePath);
+      return res.status(400).json({ error: 'Valid title and episode number are required.' });
     }
 
     const show = await prisma.show.findUnique({ where: { id: showId } });
     if (!show) {
+      safeUnlink(uploadedFilePath);
       return res.status(404).json({ error: 'Show not found.' });
     }
 
@@ -164,17 +187,23 @@ const episodeUploadHandler = async (req, res) => {
     }
 
     const rawVideoPath = req.file.path; // Local disk path in shared volume
+    const effectiveStorageType = (storageType || process.env.STORAGE_TYPE || 'local').toLowerCase().trim();
+    const effectiveLocalPath = normalizePlatformPath(localStoragePath || process.env.LOCAL_STORAGE_PATH || '');
+    if (effectiveStorageType !== 's3' && effectiveLocalPath) {
+      registerExtraStoragePath(effectiveLocalPath);
+    }
 
     // Create episode record in DB with PENDING transcodeStatus
     const episode = await prisma.episode.create({
       data: {
         showId,
-        title,
-        episodeNumber: parseInt(episodeNumber),
+        title: cleanTitle,
+        episodeNumber: parsedEpNum,
         description: description || '',
-        duration: duration || '',
+        duration: duration ? String(duration).slice(0, 190) : '',
         transcodeStatus: 'PENDING',
         stageDetails: JSON.stringify({
+          storageType: effectiveStorageType,
           uploadServer: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' },
           transcoding: { percent: 0, speed: '0x', eta: 0, status: 'PENDING' },
           uploadS3: { percent: 0, speed: '0 MB/s', eta: 0, status: 'PENDING' }
@@ -185,41 +214,40 @@ const episodeUploadHandler = async (req, res) => {
     const s3FolderKey = `videos/show_${showId}/ep_${episode.id}/`;
 
     // Tag raw file with episodeId for reliable recovery, sync, and retry
-    const cleanOrigName = (req.file.originalname || 'video.mp4').replace(/[^a-zA-Z0-9._-]/g, '_');
+    const cleanOrigName = sanitizeFileName(req.file.originalname, 'video.mp4');
     const dedicatedFileName = `raw-${Date.now()}-ep_${episode.id}-${cleanOrigName}`;
     const dedicatedFilePath = path.join(path.dirname(rawVideoPath), dedicatedFileName);
     try {
       if (fs.existsSync(rawVideoPath)) {
-        fs.renameSync(rawVideoPath, dedicatedFilePath);
+        moveFileSafe(rawVideoPath, dedicatedFilePath);
       }
     } catch (e) { }
     const activeRawPath = fs.existsSync(dedicatedFilePath) ? dedicatedFilePath : rawVideoPath;
 
-    // Always enqueue into TranscodeQueueManager so transcoding starts immediately
-    console.log(`[Admin Upload] Enqueueing Episode ${episode.id} into TranscodeQueueManager...`);
-    transcodeQueueManager.enqueueJob({
-      episodeId: episode.id,
-      showId: showId,
-      rawVideoPath: activeRawPath,
-      s3FolderKey: s3FolderKey,
-      storageType: storageType || process.env.STORAGE_TYPE || 'local',
-      localStoragePath: localStoragePath || process.env.LOCAL_STORAGE_PATH || '',
-    });
+    const useExternalWorker = String(process.env.USE_EXTERNAL_WORKER || '').toLowerCase() === 'true';
 
-    // Also push to Redis if available for external worker visibility
-    if (redis.status === 'ready') {
-      try {
-        await redis.lpush('transcode_tasks', JSON.stringify({
-          episodeId: episode.id,
-          showId: showId,
-          showTitle: show.title,
-          episodeNumber: episode.episodeNumber,
-          sourceVideoPath: rawVideoPath,
-          s3FolderKey: s3FolderKey,
-          storageType: storageType || process.env.STORAGE_TYPE || 'local',
-          localStoragePath: localStoragePath || process.env.LOCAL_STORAGE_PATH || '',
-        }));
-      } catch (e) { }
+    if (useExternalWorker && redis.status === 'ready') {
+      await redis.lpush('transcode_tasks', JSON.stringify({
+        episodeId: episode.id,
+        showId: showId,
+        showTitle: show.title,
+        episodeNumber: episode.episodeNumber,
+        sourceVideoPath: activeRawPath,
+        s3FolderKey: s3FolderKey,
+        storageType: effectiveStorageType,
+        localStoragePath: effectiveLocalPath,
+      }));
+      console.log(`[Admin Upload] Dispatched Episode ${episode.id} to external Redis worker.`);
+    } else {
+      console.log(`[Admin Upload] Enqueueing Episode ${episode.id} into TranscodeQueueManager...`);
+      transcodeQueueManager.enqueueJob({
+        episodeId: episode.id,
+        showId: showId,
+        rawVideoPath: activeRawPath,
+        s3FolderKey: s3FolderKey,
+        storageType: effectiveStorageType,
+        localStoragePath: effectiveLocalPath,
+      });
     }
 
     res.status(201).json({
@@ -227,8 +255,9 @@ const episodeUploadHandler = async (req, res) => {
       episode,
     });
   } catch (error) {
+    safeUnlink(uploadedFilePath);
     console.error('Error uploading episode:', error);
-    res.status(500).json({ error: 'Internal server error.' });
+    res.status(500).json({ error: error.message || 'Internal server error.' });
   }
 };
 
@@ -246,8 +275,9 @@ router.get('/upload-chunk-status', authenticate, requireAdmin, (req, res) => {
       return res.status(400).json({ error: 'uploadId is required.' });
     }
 
-    const safeUploadId = uploadId.replace(/[^a-zA-Z0-9_-]/g, '_');
-    const chunksDir = path.join(uploadsDir, `chunks_${safeUploadId}`);
+    const activeUploadsDir = getUploadsDir();
+    const safeUploadId = String(uploadId).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 140);
+    const chunksDir = path.join(activeUploadsDir, `chunks_${safeUploadId}`);
 
     if (!fs.existsSync(chunksDir)) {
       return res.json({ uploadedChunks: [] });
@@ -255,7 +285,7 @@ router.get('/upload-chunk-status', authenticate, requireAdmin, (req, res) => {
 
     const files = fs.readdirSync(chunksDir);
     const uploadedChunks = files
-      .filter(f => f.startsWith('chunk_'))
+      .filter(f => /^chunk_\d+$/.test(f))
       .map(f => parseInt(f.replace('chunk_', ''), 10))
       .filter(n => !isNaN(n));
 
@@ -266,93 +296,103 @@ router.get('/upload-chunk-status', authenticate, requireAdmin, (req, res) => {
   }
 });
 
-// POST /api/admin/upload-chunk - Upload individual 5MB chunk with resume support
+// POST /api/admin/upload-chunk - Upload individual chunk with resume support
 router.post('/upload-chunk', authenticate, requireAdmin, videoUpload.single('chunk'), (req, res) => {
   try {
     const { uploadId, chunkIndex } = req.body;
-    if (!uploadId || chunkIndex === undefined || !req.file) {
-      return res.status(400).json({ error: 'uploadId, chunkIndex, and chunk file are required.' });
+    if (!uploadId || chunkIndex === undefined || !/^\d+$/.test(String(chunkIndex).trim()) || !req.file) {
+      if (req.file && req.file.path) safeUnlink(req.file.path);
+      return res.status(400).json({ error: 'Valid uploadId, numeric chunkIndex, and chunk file are required.' });
     }
 
-    const safeUploadId = uploadId.replace(/[^a-zA-Z0-9_-]/g, '_');
-    const chunksDir = path.join(uploadsDir, `chunks_${safeUploadId}`);
+    const parsedChunkIndex = parseInt(String(chunkIndex).trim(), 10);
+    const activeUploadsDir = getUploadsDir();
+    const safeUploadId = String(uploadId).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 140);
+    const chunksDir = path.join(activeUploadsDir, `chunks_${safeUploadId}`);
 
     if (!fs.existsSync(chunksDir)) {
       fs.mkdirSync(chunksDir, { recursive: true });
     }
 
-    const targetChunkPath = path.join(chunksDir, `chunk_${chunkIndex}`);
-    if (fs.existsSync(targetChunkPath)) {
-      fs.unlinkSync(targetChunkPath);
-    }
-    fs.renameSync(req.file.path, targetChunkPath);
+    const targetChunkPath = path.join(chunksDir, `chunk_${parsedChunkIndex}`);
+    moveFileSafe(req.file.path, targetChunkPath);
 
-    return res.json({ success: true, chunkIndex: parseInt(chunkIndex, 10) });
+    return res.json({ success: true, chunkIndex: parsedChunkIndex });
   } catch (error) {
+    if (req.file && req.file.path) safeUnlink(req.file.path);
     console.error('Error saving chunk:', error);
-    res.status(500).json({ error: 'Failed to save chunk.' });
+    res.status(500).json({ error: error.message || 'Failed to save chunk.' });
   }
 });
 
-// Stream reassemble chunks to disk safely with backpressure handling (prevents writev ERR_SYSTEM_ERROR on 3GB+ files)
-function reassembleChunks(chunksDir, totalChunks, finalRawPath) {
-  return new Promise((resolve, reject) => {
-    const writeStream = fs.createWriteStream(finalRawPath);
-    let index = 0;
+// Stream reassemble chunks to disk safely with backpressure and clean FD closure on Windows/Linux
+async function reassembleChunks(chunksDir, totalChunks, finalRawPath) {
+  const writeStream = fs.createWriteStream(finalRawPath);
+  const streamFinished = new Promise((resolve, reject) => {
+    writeStream.on('finish', resolve);
+    writeStream.on('error', reject);
+  });
 
-    function appendNext() {
-      if (index >= totalChunks) {
-        writeStream.end();
-        return;
-      }
-
+  try {
+    for (let index = 0; index < totalChunks; index++) {
       const cPath = path.join(chunksDir, `chunk_${index}`);
       if (!fs.existsSync(cPath)) {
-        writeStream.destroy();
-        return reject(new Error(`Missing chunk ${index} of ${totalChunks}`));
+        throw new Error(`Missing chunk ${index} of ${totalChunks}`);
       }
 
       const readStream = fs.createReadStream(cPath);
-      readStream.on('error', (err) => {
-        writeStream.destroy();
-        reject(err);
-      });
-
-      readStream.on('end', () => {
-        try { fs.unlinkSync(cPath); } catch (e) { }
-        index++;
-        appendNext();
-      });
-
-      readStream.pipe(writeStream, { end: false });
+      try {
+        for await (const data of readStream) {
+          if (!writeStream.write(data)) {
+            await new Promise((resolve, reject) => {
+              const onDrain = () => { cleanup(); resolve(); };
+              const onErr = (err) => { cleanup(); reject(err); };
+              const cleanup = () => {
+                writeStream.removeListener('drain', onDrain);
+                writeStream.removeListener('error', onErr);
+              };
+              writeStream.once('drain', onDrain);
+              writeStream.once('error', onErr);
+            });
+          }
+        }
+      } finally {
+        readStream.destroy();
+      }
+      safeUnlink(cPath);
     }
 
-    writeStream.on('finish', () => {
-      resolve();
-    });
-
-    writeStream.on('error', (err) => {
-      reject(err);
-    });
-
-    appendNext();
-  });
+    writeStream.end();
+    await streamFinished;
+  } catch (err) {
+    writeStream.destroy();
+    safeUnlink(finalRawPath);
+    throw err;
+  }
 }
 
 // POST /api/admin/upload-chunk-finalize - Reassemble all chunks into final raw video & trigger transcoding
 router.post('/upload-chunk-finalize', authenticate, requireAdmin, async (req, res) => {
   try {
     const { uploadId, showId, title, episodeNumber, description, duration, totalChunks, fileName, storageType, localStoragePath } = req.body;
-    if (!uploadId || !showId || !title || !episodeNumber || !totalChunks) {
-      return res.status(400).json({ error: 'Missing required parameters for finalization.' });
-    }
-
+    const cleanTitle = title ? String(title).trim().slice(0, 190) : '';
     const parsedShowId = parseInt(showId, 10);
     const parsedEpNum = parseInt(episodeNumber, 10);
     const parsedTotalChunks = parseInt(totalChunks, 10);
 
-    const safeUploadId = uploadId.replace(/[^a-zA-Z0-9_-]/g, '_');
-    const chunksDir = path.join(uploadsDir, `chunks_${safeUploadId}`);
+    if (!uploadId || isNaN(parsedShowId) || !cleanTitle || isNaN(parsedEpNum) || parsedEpNum < 1 || isNaN(parsedTotalChunks) || parsedTotalChunks < 1) {
+      return res.status(400).json({ error: 'Missing or invalid parameters for upload finalization.' });
+    }
+
+    // Verify show exists BEFORE consuming/deleting chunks
+    const show = await prisma.show.findUnique({ where: { id: parsedShowId } });
+    if (!show) {
+      return res.status(404).json({ error: 'Show not found.' });
+    }
+
+    const activeUploadsDir = getUploadsDir();
+    const safeUploadId = String(uploadId).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 140);
+    const chunksDir = path.join(activeUploadsDir, `chunks_${safeUploadId}`);
 
     if (!fs.existsSync(chunksDir)) {
       return res.status(404).json({ error: 'Chunk folder not found. Please upload chunks again.' });
@@ -365,31 +405,33 @@ router.post('/upload-chunk-finalize', authenticate, requireAdmin, async (req, re
       }
     }
 
-    const cleanFileName = (fileName || 'video.mkv').replace(/[^a-zA-Z0-9._-]/g, '_');
+    const cleanFileName = sanitizeFileName(fileName, 'video.mkv');
     const finalRawFileName = `raw-${Date.now()}-${cleanFileName}`;
-    const finalRawPath = path.join(uploadsDir, finalRawFileName);
+    const finalRawPath = path.join(activeUploadsDir, finalRawFileName);
 
-    // Reassemble chunks safely with stream piping
+    // Reassemble chunks safely
     await reassembleChunks(chunksDir, parsedTotalChunks, finalRawPath);
 
     try {
-      fs.rmdirSync(chunksDir);
+      fs.rmSync(chunksDir, { recursive: true, force: true });
     } catch (e) { }
 
-    const show = await prisma.show.findUnique({ where: { id: parsedShowId } });
-    if (!show) {
-      return res.status(404).json({ error: 'Show not found.' });
+    const effectiveStorageType = (storageType || process.env.STORAGE_TYPE || 'local').toLowerCase().trim();
+    const effectiveLocalPath = normalizePlatformPath(localStoragePath || process.env.LOCAL_STORAGE_PATH || '');
+    if (effectiveStorageType !== 's3' && effectiveLocalPath) {
+      registerExtraStoragePath(effectiveLocalPath);
     }
 
     const episode = await prisma.episode.create({
       data: {
         showId: parsedShowId,
-        title,
+        title: cleanTitle,
         episodeNumber: parsedEpNum,
         description: description || '',
-        duration: duration || '',
+        duration: duration ? String(duration).slice(0, 190) : '',
         transcodeStatus: 'PENDING',
         stageDetails: JSON.stringify({
+          storageType: effectiveStorageType,
           uploadServer: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' },
           transcoding: { percent: 0, speed: '0x', eta: 0, status: 'PENDING' },
           uploadS3: { percent: 0, speed: '0 MB/s', eta: 0, status: 'PENDING' }
@@ -401,39 +443,38 @@ router.post('/upload-chunk-finalize', authenticate, requireAdmin, async (req, re
 
     // Rename raw video file to include episodeId for reliable recovery, sync, and retry
     const dedicatedRawFileName = `raw-${Date.now()}-ep_${episode.id}-${cleanFileName}`;
-    const dedicatedRawPath = path.join(uploadsDir, dedicatedRawFileName);
+    const dedicatedRawPath = path.join(activeUploadsDir, dedicatedRawFileName);
     try {
       if (fs.existsSync(finalRawPath)) {
-        fs.renameSync(finalRawPath, dedicatedRawPath);
+        moveFileSafe(finalRawPath, dedicatedRawPath);
       }
     } catch (e) { }
     const activeRawPath = fs.existsSync(dedicatedRawPath) ? dedicatedRawPath : finalRawPath;
 
-    // Always enqueue into TranscodeQueueManager so transcoding starts immediately
-    console.log(`[Admin Chunk Finalize] Enqueueing Episode ${episode.id} into TranscodeQueueManager...`);
-    transcodeQueueManager.enqueueJob({
-      episodeId: episode.id,
-      showId: parsedShowId,
-      rawVideoPath: activeRawPath,
-      s3FolderKey: s3FolderKey,
-      storageType: storageType || process.env.STORAGE_TYPE || 'local',
-      localStoragePath: localStoragePath || process.env.LOCAL_STORAGE_PATH || '',
-    });
+    const useExternalWorker = String(process.env.USE_EXTERNAL_WORKER || '').toLowerCase() === 'true';
 
-    // Also push to Redis if available for external worker visibility
-    if (redis.status === 'ready') {
-      try {
-        await redis.lpush('transcode_tasks', JSON.stringify({
-          episodeId: episode.id,
-          showId: parsedShowId,
-          showTitle: show.title,
-          episodeNumber: episode.episodeNumber,
-          sourceVideoPath: activeRawPath,
-          s3FolderKey: s3FolderKey,
-          storageType: storageType || process.env.STORAGE_TYPE || 'local',
-          localStoragePath: localStoragePath || process.env.LOCAL_STORAGE_PATH || '',
-        }));
-      } catch (e) { }
+    if (useExternalWorker && redis.status === 'ready') {
+      await redis.lpush('transcode_tasks', JSON.stringify({
+        episodeId: episode.id,
+        showId: parsedShowId,
+        showTitle: show.title,
+        episodeNumber: episode.episodeNumber,
+        sourceVideoPath: activeRawPath,
+        s3FolderKey: s3FolderKey,
+        storageType: effectiveStorageType,
+        localStoragePath: effectiveLocalPath,
+      }));
+      console.log(`[Admin Chunk Finalize] Dispatched Episode ${episode.id} to external Redis worker.`);
+    } else {
+      console.log(`[Admin Chunk Finalize] Enqueueing Episode ${episode.id} into TranscodeQueueManager...`);
+      transcodeQueueManager.enqueueJob({
+        episodeId: episode.id,
+        showId: parsedShowId,
+        rawVideoPath: activeRawPath,
+        s3FolderKey: s3FolderKey,
+        storageType: effectiveStorageType,
+        localStoragePath: effectiveLocalPath,
+      });
     }
 
     return res.status(201).json({
@@ -442,7 +483,7 @@ router.post('/upload-chunk-finalize', authenticate, requireAdmin, async (req, re
     });
   } catch (error) {
     console.error('Error finalizing chunked upload:', error);
-    res.status(500).json({ error: 'Internal server error finalizing upload.' });
+    res.status(500).json({ error: error.message || 'Internal server error finalizing upload.' });
   }
 });
 
@@ -451,7 +492,7 @@ router.get('/tasks', authenticate, requireAdmin, async (req, res) => {
   try {
     const episodes = await prisma.episode.findMany({
       where: {
-        transcodeStatus: { in: ['PENDING', 'PROCESSING', 'FAILED', 'COMPLETED'] }
+        transcodeStatus: { in: ['PENDING', 'PROCESSING', 'PAUSED', 'FAILED', 'COMPLETED'] }
       },
       orderBy: { updatedAt: 'desc' },
       include: {
@@ -465,7 +506,7 @@ router.get('/tasks', authenticate, requireAdmin, async (req, res) => {
     // Auto-heal only for truly ORPHANED episodes:
     // If an episode has been abandoned (updatedAt > 15 minutes ago), not running in queue,
     // AND master.m3u8 ACTUALLY exists on disk in local storage, only then mark COMPLETED.
-    const uploadsDir = getUploadsDir();
+    const uploadRoots = getAllUploadRoots();
     const now = Date.now();
     for (const ep of episodes) {
       const isJobRunning = transcodeQueueManager.currentJob && String(transcodeQueueManager.currentJob.episodeId) === String(ep.id);
@@ -479,10 +520,10 @@ router.get('/tasks', authenticate, requireAdmin, async (req, res) => {
       // Only heal orphaned jobs that are stuck in PROCESSING or PENDING
       if (ep.transcodeStatus === 'PROCESSING' || ep.transcodeStatus === 'PENDING') {
         const cleanKey = `videos/show_${ep.showId}/ep_${ep.id}`;
-        const localMaster = path.join(uploadsDir, cleanKey, 'master.m3u8');
+        const foundMaster = uploadRoots.some(root => fs.existsSync(path.join(root, cleanKey, 'master.m3u8')));
 
         // Only mark COMPLETED if master.m3u8 ACTUALLY exists on disk
-        if (fs.existsSync(localMaster)) {
+        if (foundMaster) {
           const resolvedUrl = `/uploads/${cleanKey}/master.m3u8`;
           ep.transcodeStatus = 'COMPLETED';
           ep.videoUrl = resolvedUrl;
@@ -491,6 +532,7 @@ router.get('/tasks', authenticate, requireAdmin, async (req, res) => {
           }
 
           const completedStageDetails = JSON.stringify({
+            storageType: 'local',
             uploadServer: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' },
             transcoding: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' },
             uploadS3: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' }
@@ -529,13 +571,13 @@ router.post('/tasks/:id/complete', authenticate, requireAdmin, async (req, res) 
       return res.status(404).json({ error: 'Episode not found.' });
     }
 
-    const uploadsDir = getUploadsDir();
+    const uploadRoots = getAllUploadRoots();
     const cleanKey = `videos/show_${episode.showId}/ep_${episode.id}`;
-    const localMaster = path.join(uploadsDir, cleanKey, 'master.m3u8');
+    const hasLocalMaster = uploadRoots.some(root => fs.existsSync(path.join(root, cleanKey, 'master.m3u8')));
 
     let resolvedUrl = episode.videoUrl;
     if (!resolvedUrl || !resolvedUrl.includes('master.m3u8')) {
-      if (fs.existsSync(localMaster)) {
+      if (hasLocalMaster) {
         resolvedUrl = `/uploads/${cleanKey}/master.m3u8`;
       } else {
         const bucket = process.env.AWS_S3_BUCKET || 'serverbuket-12';
@@ -599,55 +641,40 @@ router.post('/tasks/:id/retry', authenticate, requireAdmin, async (req, res) => 
       return res.status(404).json({ error: 'Episode not found.' });
     }
 
-    // Find raw source video file in uploads directory specifically for this episode
-    const activeUploadsDir = getUploadsDir();
+    // Find raw source video file across upload roots specifically for this episode
+    const uploadRoots = getAllUploadRoots();
     let rawVideoPath = null;
 
-    if (fs.existsSync(activeUploadsDir)) {
-      const files = fs.readdirSync(activeUploadsDir);
-      // Priority 1: Match files with explicit ep_${episodeId}
+    for (const rootDir of uploadRoots) {
+      if (!fs.existsSync(rootDir)) continue;
+      const files = fs.readdirSync(rootDir);
+      // Priority 1: Match files explicitly tagged with this episodeId
       let matchFile = files.find(f =>
         f.startsWith('raw-') && (
           f.includes(`ep_${episodeId}-`) ||
           f.includes(`ep_${episodeId}_`) ||
+          f.includes(`ep_${episodeId}.`) ||
           f.includes(`_${episodeId}_`) ||
-          f.includes(`_${episodeId}.`) ||
-          f.includes(`ep${episodeId}`)
+          f.includes(`_${episodeId}.`)
         )
       );
-      // Priority 2: Match files containing episodeId
+      // Priority 2: Untagged raw files (do NOT steal files explicitly tagged with another ep_<otherId>)
       if (!matchFile) {
-        matchFile = files.find(f => f.includes(`ep_${episodeId}`) || f.includes(`ep${episodeId}`) || f.includes(episodeId.toString()));
-      }
-      // Priority 3: If only one raw file exists in uploadsDir, use it
-      if (!matchFile) {
-        const rawFiles = files.filter(f => f.startsWith('raw-'));
-        if (rawFiles.length === 1) {
-          matchFile = rawFiles[0];
-        } else if (rawFiles.length > 1) {
-          // Priority 4: Pick the most recently modified raw file
-          rawFiles.sort((a, b) => {
-            try {
-              const statA = fs.statSync(path.join(activeUploadsDir, a));
-              const statB = fs.statSync(path.join(activeUploadsDir, b));
-              return statB.mtimeMs - statA.mtimeMs;
-            } catch (e) {
-              return 0;
-            }
-          });
-          matchFile = rawFiles[0];
+        const untaggedRawFiles = files.filter(f => f.startsWith('raw-') && !/ep_\d+/.test(f));
+        if (untaggedRawFiles.length === 1) {
+          matchFile = untaggedRawFiles[0];
         }
       }
       if (matchFile) {
-        rawVideoPath = path.join(activeUploadsDir, matchFile);
+        rawVideoPath = path.join(rootDir, matchFile);
+        break;
       }
-    }
 
-    // Also check legacy folder path
-    if (!rawVideoPath || !fs.existsSync(rawVideoPath)) {
-      const legacyPath = path.join(activeUploadsDir, 'temp_raw', `raw_show_${episode.showId}_ep_${episode.id}.mp4`);
+      // Also check legacy folder path
+      const legacyPath = path.join(rootDir, 'temp_raw', `raw_show_${episode.showId}_ep_${episode.id}.mp4`);
       if (fs.existsSync(legacyPath)) {
         rawVideoPath = legacyPath;
+        break;
       }
     }
 
@@ -656,6 +683,8 @@ router.post('/tasks/:id/retry', authenticate, requireAdmin, async (req, res) => 
     }
 
     const s3FolderKey = `videos/show_${episode.showId}/ep_${episode.id}/`;
+    const effectiveStorageType = (process.env.STORAGE_TYPE || 'local').toLowerCase().trim();
+    const effectiveLocalPath = normalizePlatformPath(process.env.LOCAL_STORAGE_PATH || '');
 
     // Reset status to PROCESSING with reset stageDetails
     const updatedEpisode = await prisma.episode.update({
@@ -663,6 +692,7 @@ router.post('/tasks/:id/retry', authenticate, requireAdmin, async (req, res) => 
       data: {
         transcodeStatus: 'PROCESSING',
         stageDetails: JSON.stringify({
+          storageType: effectiveStorageType,
           uploadServer: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' },
           transcoding: { percent: 0.1, speed: '1.0x', eta: 0, status: 'PROCESSING' },
           uploadS3: { percent: 0, speed: '0 MB/s', eta: 0, status: 'PENDING' }
@@ -670,30 +700,29 @@ router.post('/tasks/:id/retry', authenticate, requireAdmin, async (req, res) => 
       }
     });
 
-    // Always enqueue into TranscodeQueueManager so retry runs immediately
-    console.log(`[Admin Retry] Enqueueing Episode ${episode.id} into TranscodeQueueManager...`);
-    transcodeQueueManager.enqueueJob({
-      episodeId: episode.id,
-      showId: episode.showId,
-      rawVideoPath: rawVideoPath,
-      s3FolderKey: s3FolderKey,
-      storageType: process.env.STORAGE_TYPE || 'local',
-      localStoragePath: process.env.LOCAL_STORAGE_PATH || '',
-    });
+    const useExternalWorker = String(process.env.USE_EXTERNAL_WORKER || '').toLowerCase() === 'true';
 
-    if (redis.status === 'ready') {
-      try {
-        await redis.lpush('transcode_tasks', JSON.stringify({
-          episodeId: episode.id,
-          showId: episode.showId,
-          showTitle: episode.show ? episode.show.title : `Show #${episode.showId}`,
-          episodeNumber: episode.episodeNumber,
-          sourceVideoPath: rawVideoPath,
-          s3FolderKey: s3FolderKey,
-          storageType: process.env.STORAGE_TYPE || 'local',
-          localStoragePath: process.env.LOCAL_STORAGE_PATH || '',
-        }));
-      } catch (e) { }
+    if (useExternalWorker && redis.status === 'ready') {
+      await redis.lpush('transcode_tasks', JSON.stringify({
+        episodeId: episode.id,
+        showId: episode.showId,
+        showTitle: episode.show ? episode.show.title : `Show #${episode.showId}`,
+        episodeNumber: episode.episodeNumber,
+        sourceVideoPath: rawVideoPath,
+        s3FolderKey: s3FolderKey,
+        storageType: effectiveStorageType,
+        localStoragePath: effectiveLocalPath,
+      }));
+    } else {
+      console.log(`[Admin Retry] Enqueueing Episode ${episode.id} into TranscodeQueueManager...`);
+      transcodeQueueManager.enqueueJob({
+        episodeId: episode.id,
+        showId: episode.showId,
+        rawVideoPath: rawVideoPath,
+        s3FolderKey: s3FolderKey,
+        storageType: effectiveStorageType,
+        localStoragePath: effectiveLocalPath,
+      });
     }
 
     return res.json({
@@ -824,45 +853,50 @@ router.post('/episodes/manual', authenticate, requireAdmin, async (req, res) => 
 // POST /api/admin/clean-uploads - Manual trigger to purge raw video files & temp chunk folders > 2 days old
 router.post('/clean-uploads', authenticate, requireAdmin, (req, res) => {
   try {
-    if (!fs.existsSync(uploadsDir)) {
+    const uploadRoots = getAllUploadRoots();
+    if (uploadRoots.length === 0) {
       return res.json({ message: 'Uploads directory is empty.', deletedCount: 0, freedMB: 0 });
     }
 
-    const files = fs.readdirSync(uploadsDir);
     const now = Date.now();
     const TWO_DAYS_MS = 2 * 24 * 60 * 60 * 1000; // 48 hours
 
     let deletedCount = 0;
     let freedBytes = 0;
 
-    files.forEach(file => {
-      // Never delete persistent application assets (videos, posters, banners, settings)
-      if (file === 'videos' || file === 'posters' || file === 'banners' || file === 'settings.json') {
-        return;
-      }
+    for (const rootDir of uploadRoots) {
+      if (!fs.existsSync(rootDir)) continue;
+      const files = fs.readdirSync(rootDir);
 
-      const filePath = path.join(uploadsDir, file);
-      try {
-        const stats = fs.statSync(filePath);
-        const ageMs = now - stats.mtimeMs;
-
-        if (ageMs > TWO_DAYS_MS) {
-          const isRawVideo = file.startsWith('raw-') || /\.(mkv|mp4|avi|mov|ts|m3u8)$/i.test(file);
-          const isChunkDir = stats.isDirectory() && file.startsWith('chunks_');
-          const isTranscodeDir = stats.isDirectory() && file.startsWith('transcode_');
-
-          if (isRawVideo || isChunkDir || isTranscodeDir) {
-            if (stats.isDirectory()) {
-              fs.rmSync(filePath, { recursive: true, force: true });
-            } else {
-              freedBytes += stats.size;
-              fs.unlinkSync(filePath);
-            }
-            deletedCount++;
-          }
+      files.forEach(file => {
+        // Never delete persistent application assets (videos, posters, banners, settings)
+        if (file === 'videos' || file === 'posters' || file === 'banners' || file === 'settings.json') {
+          return;
         }
-      } catch (err) { }
-    });
+
+        const filePath = path.join(rootDir, file);
+        try {
+          const stats = fs.statSync(filePath);
+          const ageMs = now - stats.mtimeMs;
+
+          if (ageMs > TWO_DAYS_MS) {
+            const isRawVideo = file.startsWith('raw-') || /\.(mkv|mp4|avi|mov|ts|m3u8)$/i.test(file);
+            const isChunkDir = stats.isDirectory() && file.startsWith('chunks_');
+            const isTranscodeDir = stats.isDirectory() && file.startsWith('transcode_');
+
+            if (isRawVideo || isChunkDir || isTranscodeDir) {
+              if (stats.isDirectory()) {
+                fs.rmSync(filePath, { recursive: true, force: true });
+              } else {
+                freedBytes += stats.size;
+                fs.unlinkSync(filePath);
+              }
+              deletedCount++;
+            }
+          }
+        } catch (err) { }
+      });
+    }
 
     const freedMB = (freedBytes / (1024 * 1024)).toFixed(1);
     return res.json({
@@ -1023,14 +1057,14 @@ router.post(['/banners', '/shows/banners'], authenticate, requireAdmin, imageUpl
     let finalBannerUrl = bannerUrlParam || null;
     if (req.files && req.files['banner'] && req.files['banner'][0]) {
       const bannerFile = req.files['banner'][0];
-      const bannerKey = `banners/${Date.now()}-${bannerFile.originalname}`;
+      const bannerKey = `banners/${Date.now()}-${sanitizeFileName(bannerFile.originalname, 'banner.jpg')}`;
       finalBannerUrl = await uploadToS3(bannerKey, bannerFile.buffer, bannerFile.mimetype);
     }
 
     let finalPosterUrl = posterUrlParam || null;
     if (req.files && req.files['poster'] && req.files['poster'][0]) {
       const posterFile = req.files['poster'][0];
-      const posterKey = `posters/${Date.now()}-${posterFile.originalname}`;
+      const posterKey = `posters/${Date.now()}-${sanitizeFileName(posterFile.originalname, 'poster.jpg')}`;
       finalPosterUrl = await uploadToS3(posterKey, posterFile.buffer, posterFile.mimetype);
     }
 
@@ -1193,7 +1227,7 @@ router.post('/shows/:id/feature', authenticate, requireAdmin, imageUpload.fields
     let bannerUrl = show.banner;
     if (req.files && req.files['banner']) {
       const bannerFile = req.files['banner'][0];
-      const bannerKey = `banners/${Date.now()}-${bannerFile.originalname}`;
+      const bannerKey = `banners/${Date.now()}-${sanitizeFileName(bannerFile.originalname, 'banner.jpg')}`;
       bannerUrl = await uploadToS3(bannerKey, bannerFile.buffer, bannerFile.mimetype);
     }
 
@@ -1407,16 +1441,16 @@ router.put('/shows/:id', authenticate, requireAdmin, imageUpload.fields([{ name:
     let posterUrl = currentShow.poster;
     if (req.files && req.files['poster']) {
       const posterFile = req.files['poster'][0];
-      const posterKey = `posters/${Date.now()}-${posterFile.originalname}`;
-      console.log(`Uploading updated poster: ${posterKey} to S3...`);
+      const posterKey = `posters/${Date.now()}-${sanitizeFileName(posterFile.originalname, 'poster.jpg')}`;
+      console.log(`Uploading updated poster: ${posterKey}...`);
       posterUrl = await uploadToS3(posterKey, posterFile.buffer, posterFile.mimetype);
     }
 
     let bannerUrl = currentShow.banner;
     if (req.files && req.files['banner']) {
       const bannerFile = req.files['banner'][0];
-      const bannerKey = `banners/${Date.now()}-${bannerFile.originalname}`;
-      console.log(`Uploading updated banner: ${bannerKey} to S3...`);
+      const bannerKey = `banners/${Date.now()}-${sanitizeFileName(bannerFile.originalname, 'banner.jpg')}`;
+      console.log(`Uploading updated banner: ${bannerKey}...`);
       bannerUrl = await uploadToS3(bannerKey, bannerFile.buffer, bannerFile.mimetype);
     }
 

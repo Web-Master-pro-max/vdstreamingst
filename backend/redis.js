@@ -2,8 +2,14 @@ const Redis = require('ioredis');
 const fs = require('fs');
 
 let lastRedisErrorTime = 0;
-const defaultRedisUrl = fs.existsSync('/.dockerenv') ? 'redis://redis:6379' : 'redis://127.0.0.1:6379';
-const redisUrl = process.env.REDIS_URL || defaultRedisUrl;
+const inDocker = fs.existsSync('/.dockerenv');
+const defaultRedisUrl = inDocker ? 'redis://redis:6379' : 'redis://127.0.0.1:6379';
+let redisUrl = process.env.REDIS_URL || defaultRedisUrl;
+
+// When running outside Docker (e.g. native Windows/Linux dev), Docker hostname 'redis' will not resolve
+if (!inDocker && /^redis:\/\/redis(?=[:/]|$)/i.test(redisUrl)) {
+  redisUrl = redisUrl.replace(/^redis:\/\/redis/i, 'redis://127.0.0.1');
+}
 
 const redis = new Redis(redisUrl, {
   maxRetriesPerRequest: 1,

@@ -46,23 +46,32 @@ router.post('/transcode-status', async (req, res) => {
     }
 
     if (status === 'COMPLETED') {
+      const resolvedStorageType = storageType || (videoUrl && videoUrl.startsWith('/uploads') ? 'local' : 's3');
       updateData.stageDetails = JSON.stringify({
+        storageType: resolvedStorageType,
         uploadServer: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' },
         transcoding: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' },
         uploadS3: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' }
       });
     } else if (stageDetails) {
       let stageObj = typeof stageDetails === 'string' ? JSON.parse(stageDetails) : stageDetails;
-      if (error && stageObj.transcoding) {
+      if (storageType && !stageObj.storageType) {
+        stageObj.storageType = storageType;
+      }
+      if (error && stageObj.transcoding && stageObj.transcoding.status !== 'COMPLETED') {
         stageObj.transcoding.error = error;
         if (!stageObj.transcoding.speed || stageObj.transcoding.speed === '0x') {
           stageObj.transcoding.speed = String(error).substring(0, 80);
         }
       }
+      if (error && stageObj.uploadS3 && stageObj.uploadS3.status === 'FAILED' && !stageObj.uploadS3.error) {
+        stageObj.uploadS3.error = error;
+      }
       updateData.stageDetails = JSON.stringify(stageObj);
     } else if (status === 'FAILED') {
       const errMsg = error || 'Transcode process failed';
       updateData.stageDetails = JSON.stringify({
+        storageType: storageType || 'local',
         uploadServer: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' },
         transcoding: { percent: 0, speed: errMsg.substring(0, 80), eta: 0, status: 'FAILED', error: errMsg },
         uploadS3: { percent: 0, speed: '0 MB/s', eta: 0, status: 'PENDING' }

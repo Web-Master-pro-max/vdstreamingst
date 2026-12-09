@@ -10,9 +10,10 @@ const getLocalBackend = () => {
 const DEFAULT_BACKEND = getLocalBackend();
 const isHttps = window.location.protocol === 'https:';
 const hasCustomServer = !!localStorage.getItem('infinx_server_url');
+const isLocalDevStaticPort = ['5000', '5500', '3000', '5173'].includes(window.location.port);
 const SERVER_ORIGIN = (isHttps && !hasCustomServer)
   ? ''
-  : ((window.location.protocol === 'file:' || window.location.origin === 'null' || (!window.location.origin.includes(':8000') && !isHttps))
+  : ((window.location.protocol === 'file:' || window.location.origin === 'null' || isLocalDevStaticPort || (!isHttps && hasCustomServer))
     ? DEFAULT_BACKEND
     : '');
 const API_BASE = `${SERVER_ORIGIN}/api`;

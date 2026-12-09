@@ -2339,179 +2339,179 @@
 
     // Master Anime / Lunar Catalog loader
     async function loadLunarCatalog(requestId, signal) {
-        const params = new URLSearchParams({
-          page: currentPage,
-          limit: 24,
-          sort: currentFilters.sort
-        });
+      const params = new URLSearchParams({
+        page: currentPage,
+        limit: 24,
+        sort: currentFilters.sort
+      });
 
-        if (currentFilters.search) params.append('search', currentFilters.search);
+      if (currentFilters.search) params.append('search', currentFilters.search);
 
-        let cleanGenre = '';
-        if (currentFilters.genre && currentFilters.genre !== 'all') {
-          const rawG = currentFilters.genre.toLowerCase().trim();
-          cleanGenre = ANILIST_GENRE_MAP[rawG] || currentFilters.genre;
-          params.append('genre', cleanGenre);
-        }
+      let cleanGenre = '';
+      if (currentFilters.genre && currentFilters.genre !== 'all') {
+        const rawG = currentFilters.genre.toLowerCase().trim();
+        cleanGenre = ANILIST_GENRE_MAP[rawG] || currentFilters.genre;
+        params.append('genre', cleanGenre);
+      }
 
-        if (currentFilters.format && currentFilters.format !== 'all') params.append('format', currentFilters.format);
-        if (currentFilters.season && currentFilters.season !== 'all') params.append('season', currentFilters.season);
-        if (currentFilters.year && currentFilters.year !== 'all') params.append('year', currentFilters.year);
-        if (currentFilters.status && currentFilters.status !== 'all') params.append('status', currentFilters.status);
+      if (currentFilters.format && currentFilters.format !== 'all') params.append('format', currentFilters.format);
+      if (currentFilters.season && currentFilters.season !== 'all') params.append('season', currentFilters.season);
+      if (currentFilters.year && currentFilters.year !== 'all') params.append('year', currentFilters.year);
+      if (currentFilters.status && currentFilters.status !== 'all') params.append('status', currentFilters.status);
 
-        // Immediate visual title update
-        if (catalogSectionTitle) {
-          if (cleanGenre) {
-            catalogSectionTitle.innerHTML = `
+      // Immediate visual title update
+      if (catalogSectionTitle) {
+        if (cleanGenre) {
+          catalogSectionTitle.innerHTML = `
             <span class="text-secondary-container">${cleanGenre}</span> Anime Vault
             <span class="ml-2 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-secondary-container/20 text-secondary-container border border-secondary-container/40 inline-flex items-center gap-1">
               ${cleanGenre}
               <button type="button" class="hover:text-white cursor-pointer ml-1" onclick="window.clearGenreFilter()" title="Clear genre filter">&times;</button>
             </span>
           `;
-          } else if (currentFilters.search) {
-            catalogSectionTitle.innerHTML = `Search: "<span class="text-secondary-container">${currentFilters.search}</span>"`;
-          } else if (currentTab === 'popular') {
-            catalogSectionTitle.innerHTML = `Popular This Season`;
-          } else if (currentTab === 'top-rated') {
-            catalogSectionTitle.innerHTML = `Top Rated of All Time`;
-          } else if (currentTab === 'upcoming') {
-            catalogSectionTitle.innerHTML = `Upcoming Next Season`;
-          } else if (currentTab === 'movies') {
-            catalogSectionTitle.innerHTML = `Anime Theatrical Masters`;
-          } else {
-            catalogSectionTitle.innerHTML = `Transmission Vault`;
-          }
+        } else if (currentFilters.search) {
+          catalogSectionTitle.innerHTML = `Search: "<span class="text-secondary-container">${currentFilters.search}</span>"`;
+        } else if (currentTab === 'popular') {
+          catalogSectionTitle.innerHTML = `Popular This Season`;
+        } else if (currentTab === 'top-rated') {
+          catalogSectionTitle.innerHTML = `Top Rated of All Time`;
+        } else if (currentTab === 'upcoming') {
+          catalogSectionTitle.innerHTML = `Upcoming Next Season`;
+        } else if (currentTab === 'movies') {
+          catalogSectionTitle.innerHTML = `Anime Theatrical Masters`;
+        } else {
+          catalogSectionTitle.innerHTML = `Transmission Vault`;
         }
-
-        const res = await fetch(`${API_BASE}/lunarx/browse?${params.toString()}`, { signal });
-        if (!res.ok) throw new Error(`API error ${res.status}`);
-        const data = await res.json();
-
-        if (requestId && requestId !== catalogRequestId) return;
-
-        const media = data.media || [];
-        const pageInfo = data.pageInfo || {};
-        totalPages = pageInfo.lastPage || Math.ceil((pageInfo.total || 0) / 24) || 1;
-
-        if (resultsCountBadge) {
-          const totalCount = pageInfo.total ? pageInfo.total.toLocaleString() : media.length;
-          resultsCountBadge.textContent = `${totalCount} TITLES`;
-        }
-
-        renderAnimeCards(media);
-        updatePagination(pageInfo);
       }
 
-      // Category Catalog Loader (South Hindi Dubbed, Hollywood, Bollywood, Web Series, Korean Drama, etc.)
-      async function loadCategoryCatalog(categorySlug, requestId, signal) {
-        const slugNorm = (categorySlug || '').toLowerCase().trim();
-        const catName = CATEGORY_NAMES[slugNorm] || categorySlug.replace(/-/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
+      const res = await fetch(`${API_BASE}/lunarx/browse?${params.toString()}`, { signal });
+      if (!res.ok) throw new Error(`API error ${res.status}`);
+      const data = await res.json();
 
-        if (catalogSectionTitle) {
-          catalogSectionTitle.innerHTML = `
+      if (requestId && requestId !== catalogRequestId) return;
+
+      const media = data.media || [];
+      const pageInfo = data.pageInfo || {};
+      totalPages = pageInfo.lastPage || Math.ceil((pageInfo.total || 0) / 24) || 1;
+
+      if (resultsCountBadge) {
+        const totalCount = pageInfo.total ? pageInfo.total.toLocaleString() : media.length;
+        resultsCountBadge.textContent = `${totalCount} TITLES`;
+      }
+
+      renderAnimeCards(media);
+      updatePagination(pageInfo);
+    }
+
+    // Category Catalog Loader (South Hindi Dubbed, Hollywood, Bollywood, Web Series, Korean Drama, etc.)
+    async function loadCategoryCatalog(categorySlug, requestId, signal) {
+      const slugNorm = (categorySlug || '').toLowerCase().trim();
+      const catName = CATEGORY_NAMES[slugNorm] || categorySlug.replace(/-/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
+
+      if (catalogSectionTitle) {
+        catalogSectionTitle.innerHTML = `
           <span class="text-secondary-container">${catName}</span> Vault
           <span class="ml-2 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-secondary-container/20 text-secondary-container border border-secondary-container/40 inline-flex items-center gap-1">
             ${catName}
             <button type="button" class="hover:text-white cursor-pointer ml-1" onclick="window.clearCategoryFilter()" title="Clear category filter">&times;</button>
           </span>
         `;
-        }
+      }
 
-        let shows = [];
+      let shows = [];
+      try {
+        const res = await fetch(`${API_BASE}/shows/categories`, { signal });
+        if (res.ok) {
+          const categories = await res.json();
+          const cat = categories.find(c =>
+            (c.slug && c.slug.toLowerCase() === slugNorm) ||
+            (c.name && c.name.toLowerCase() === slugNorm) ||
+            (c.slug && c.slug.toLowerCase().includes(slugNorm)) ||
+            (slugNorm.includes(c.slug && c.slug.toLowerCase()))
+          );
+          if (cat && Array.isArray(cat.shows)) {
+            shows = cat.shows;
+          }
+        }
+      } catch (e) {
+        if (e.name === 'AbortError') throw e;
+        console.warn('Failed to load shows from /categories:', e);
+      }
+
+      if (requestId && requestId !== catalogRequestId) return;
+
+      if (shows.length === 0) {
         try {
-          const res = await fetch(`${API_BASE}/shows/categories`, { signal });
+          const res = await fetch(`${API_BASE}/shows`, { signal });
           if (res.ok) {
-            const categories = await res.json();
-            const cat = categories.find(c =>
-              (c.slug && c.slug.toLowerCase() === slugNorm) ||
-              (c.name && c.name.toLowerCase() === slugNorm) ||
-              (c.slug && c.slug.toLowerCase().includes(slugNorm)) ||
-              (slugNorm.includes(c.slug && c.slug.toLowerCase()))
-            );
-            if (cat && Array.isArray(cat.shows)) {
-              shows = cat.shows;
-            }
+            const allShows = await res.json();
+            shows = allShows.filter(s => {
+              return (s.categories || []).some(sc => {
+                const cObj = sc.category || sc;
+                const cSlug = (cObj.slug || '').toLowerCase();
+                const cName = (cObj.name || '').toLowerCase();
+                return cSlug === slugNorm || cName === slugNorm || cSlug.includes(slugNorm) || slugNorm.includes(cSlug);
+              });
+            });
           }
         } catch (e) {
           if (e.name === 'AbortError') throw e;
-          console.warn('Failed to load shows from /categories:', e);
         }
-
-        if (requestId && requestId !== catalogRequestId) return;
-
-        if (shows.length === 0) {
-          try {
-            const res = await fetch(`${API_BASE}/shows`, { signal });
-            if (res.ok) {
-              const allShows = await res.json();
-              shows = allShows.filter(s => {
-                return (s.categories || []).some(sc => {
-                  const cObj = sc.category || sc;
-                  const cSlug = (cObj.slug || '').toLowerCase();
-                  const cName = (cObj.name || '').toLowerCase();
-                  return cSlug === slugNorm || cName === slugNorm || cSlug.includes(slugNorm) || slugNorm.includes(cSlug);
-                });
-              });
-            }
-          } catch (e) {
-            if (e.name === 'AbortError') throw e;
-          }
-        }
-
-        if (requestId && requestId !== catalogRequestId) return;
-
-        // If category is anime or has 0 local shows and is recognized as an AniList genre, fall back to Lunar
-        if (shows.length === 0 && (slugNorm === 'anime' || ANILIST_GENRE_MAP[slugNorm])) {
-          currentFilters.genre = ANILIST_GENRE_MAP[slugNorm] || slugNorm;
-          currentFilters.category = '';
-          return loadLunarCatalog(requestId, signal);
-        }
-
-        // Filter search
-        if (currentFilters.search) {
-          const q = currentFilters.search.toLowerCase().trim();
-          shows = shows.filter(s => (s.title && s.title.toLowerCase().includes(q)) || (s.description && s.description.toLowerCase().includes(q)));
-        }
-
-        // Filter format
-        if (currentFilters.format && currentFilters.format !== 'all') {
-          if (currentFilters.format === 'MOVIE') {
-            shows = shows.filter(s => !s.episodes || s.episodes.length <= 1);
-          } else if (currentFilters.format === 'TV') {
-            shows = shows.filter(s => s.episodes && s.episodes.length > 1);
-          }
-        }
-
-        // Sort
-        if (currentFilters.sort === 'SCORE_DESC') {
-          shows.sort((a, b) => (parseFloat(b.rating) || 0) - (parseFloat(a.rating) || 0));
-        } else if (currentFilters.sort === 'START_DATE_DESC') {
-          shows.sort((a, b) => (parseInt(b.year) || 0) - (parseInt(a.year) || 0));
-        } else if (currentFilters.sort === 'POPULARITY_DESC' || currentFilters.sort === 'TRENDING_DESC') {
-          shows.sort((a, b) => (parseFloat(b.rating) || 0) - (parseFloat(a.rating) || 0));
-        }
-
-        if (resultsCountBadge) {
-          resultsCountBadge.textContent = `${shows.length} TITLES`;
-        }
-
-        totalPages = Math.max(1, Math.ceil(shows.length / 24));
-        const startIdx = (currentPage - 1) * 24;
-        const pageShows = shows.slice(startIdx, startIdx + 24);
-
-        renderCategoryShowCards(pageShows, catName);
-        updatePagination({
-          total: shows.length,
-          hasNextPage: startIdx + 24 < shows.length,
-          lastPage: totalPages
-        });
       }
 
-      // Render Local Show Cards for Categories
-      function renderCategoryShowCards(list, catName) {
-        if (!list || list.length === 0) {
-          animeGrid.innerHTML = `
+      if (requestId && requestId !== catalogRequestId) return;
+
+      // If category is anime or has 0 local shows and is recognized as an AniList genre, fall back to Lunar
+      if (shows.length === 0 && (slugNorm === 'anime' || ANILIST_GENRE_MAP[slugNorm])) {
+        currentFilters.genre = ANILIST_GENRE_MAP[slugNorm] || slugNorm;
+        currentFilters.category = '';
+        return loadLunarCatalog(requestId, signal);
+      }
+
+      // Filter search
+      if (currentFilters.search) {
+        const q = currentFilters.search.toLowerCase().trim();
+        shows = shows.filter(s => (s.title && s.title.toLowerCase().includes(q)) || (s.description && s.description.toLowerCase().includes(q)));
+      }
+
+      // Filter format
+      if (currentFilters.format && currentFilters.format !== 'all') {
+        if (currentFilters.format === 'MOVIE') {
+          shows = shows.filter(s => !s.episodes || s.episodes.length <= 1);
+        } else if (currentFilters.format === 'TV') {
+          shows = shows.filter(s => s.episodes && s.episodes.length > 1);
+        }
+      }
+
+      // Sort
+      if (currentFilters.sort === 'SCORE_DESC') {
+        shows.sort((a, b) => (parseFloat(b.rating) || 0) - (parseFloat(a.rating) || 0));
+      } else if (currentFilters.sort === 'START_DATE_DESC') {
+        shows.sort((a, b) => (parseInt(b.year) || 0) - (parseInt(a.year) || 0));
+      } else if (currentFilters.sort === 'POPULARITY_DESC' || currentFilters.sort === 'TRENDING_DESC') {
+        shows.sort((a, b) => (parseFloat(b.rating) || 0) - (parseFloat(a.rating) || 0));
+      }
+
+      if (resultsCountBadge) {
+        resultsCountBadge.textContent = `${shows.length} TITLES`;
+      }
+
+      totalPages = Math.max(1, Math.ceil(shows.length / 24));
+      const startIdx = (currentPage - 1) * 24;
+      const pageShows = shows.slice(startIdx, startIdx + 24);
+
+      renderCategoryShowCards(pageShows, catName);
+      updatePagination({
+        total: shows.length,
+        hasNextPage: startIdx + 24 < shows.length,
+        lastPage: totalPages
+      });
+    }
+
+    // Render Local Show Cards for Categories
+    function renderCategoryShowCards(list, catName) {
+      if (!list || list.length === 0) {
+        animeGrid.innerHTML = `
           <div class="col-span-full py-20 text-center text-outline font-body-md text-sm">
             <span class="material-symbols-outlined text-4xl mb-2 block text-outline-variant">movie_filter</span>
             No titles currently available in the ${catName || 'category'} vault.
@@ -2522,32 +2522,32 @@
             </div>
           </div>
         `;
-          return;
-        }
+        return;
+      }
 
-        animeGrid.innerHTML = list.map((item, idx) => {
-          const hasEpisodes = item.episodes && item.episodes.length > 0;
-          const playUrl = hasEpisodes ? `/watch?id=${item.episodes[0].id}` : '#';
-          const rawPoster = item.poster || 'Postes/spyfamS3p.jpg';
-          const posterUrl = window.formatMediaUrl ? window.formatMediaUrl(rawPoster) : rawPoster;
-          const safeTitle = (item.title || '').replace(/'/g, "\\'");
-          const safePoster = (posterUrl || '').replace(/'/g, "\\'");
-          const safeBanner = (item.banner ? window.formatMediaUrl(item.banner) : '').replace(/'/g, "\\'");
-          const rating = item.rating || '9.8';
-          const year = item.year || 2024;
-          const audioTag = item.dubsub ? 'SUB / DUB' : 'SUB';
+      animeGrid.innerHTML = list.map((item, idx) => {
+        const hasEpisodes = item.episodes && item.episodes.length > 0;
+        const playUrl = hasEpisodes ? `/watch?id=${item.episodes[0].id}` : '#';
+        const rawPoster = item.poster || 'Postes/spyfamS3p.jpg';
+        const posterUrl = window.formatMediaUrl ? window.formatMediaUrl(rawPoster) : rawPoster;
+        const safeTitle = (item.title || '').replace(/'/g, "\\'");
+        const safePoster = (posterUrl || '').replace(/'/g, "\\'");
+        const safeBanner = (item.banner ? window.formatMediaUrl(item.banner) : '').replace(/'/g, "\\'");
+        const rating = item.rating || '9.8';
+        const year = item.year || 2024;
+        const audioTag = item.dubsub ? 'SUB / DUB' : 'SUB';
 
-          let qualityBadge = 'DOLBY';
-          const numRating = parseFloat(rating) || 8.0;
-          if (numRating >= 9.0) qualityBadge = '4K OLED';
-          else if (numRating >= 8.5) qualityBadge = 'HDR10+';
+        let qualityBadge = 'DOLBY';
+        const numRating = parseFloat(rating) || 8.0;
+        if (numRating >= 9.0) qualityBadge = '4K OLED';
+        else if (numRating >= 8.5) qualityBadge = 'HDR10+';
 
-          const inWatchlist = userWatchlist.some(w => String(w.id || w.showId) === String(item.id));
-          const bookmarkIcon = inWatchlist ? 'bookmark' : 'bookmark_add';
-          const bookmarkColor = inWatchlist ? 'text-secondary-container' : 'text-on-surface-variant';
-          const staggerDelay = Math.min(idx * 22, 380);
+        const inWatchlist = userWatchlist.some(w => String(w.id || w.showId) === String(item.id));
+        const bookmarkIcon = inWatchlist ? 'bookmark' : 'bookmark_add';
+        const bookmarkColor = inWatchlist ? 'text-secondary-container' : 'text-on-surface-variant';
+        const staggerDelay = Math.min(idx * 22, 380);
 
-          return `
+        return `
           <article class="card-animate-in group flex flex-col rounded-xl overflow-hidden bg-surface-container-low border border-white/[0.06] hover:border-secondary-container/40 transition-all duration-300" style="animation-delay: ${staggerDelay}ms">
             <div class="relative w-full aspect-[2/3] overflow-hidden bg-surface-container-highest cursor-pointer" onclick="window.openShowDetails(${item.id})">
               <img src="${posterUrl}" alt="${safeTitle}" class="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105" loading="lazy" decoding="async" onerror="this.onerror=null; this.src='Postes/spyfamS3p.jpg';">
@@ -2613,56 +2613,56 @@
             </div>
           </article>
         `;
-        }).join('');
-      }
+      }).join('');
+    }
 
-      // Render Anime Cards (Matching Stitch 2-column mobile + 6-column desktop spec)
-      function renderAnimeCards(list) {
-        if (!list || list.length === 0) {
-          animeGrid.innerHTML = `
+    // Render Anime Cards (Matching Stitch 2-column mobile + 6-column desktop spec)
+    function renderAnimeCards(list) {
+      if (!list || list.length === 0) {
+        animeGrid.innerHTML = `
           <div class="col-span-full py-20 text-center text-outline font-body-md text-sm">
             <span class="material-symbols-outlined text-4xl mb-2 block text-outline-variant">cloud_off</span>
             No anime records matched the specified filters. Try resetting search parameters.
           </div>
         `;
-          return;
+        return;
+      }
+
+      animeGrid.innerHTML = list.map((item, idx) => {
+        const audioParam = activeAudio === 'DUB' ? '&type=dub' : '';
+        const playUrl = `/watch?id=${item.anilistId}&ep=1${audioParam}`;
+        const posterUrl = item.poster || 'Postes/spyfamS3p.jpg';
+        const safeTitle = (item.title || '').replace(/'/g, "\\'");
+        const safePoster = (item.poster || '').replace(/'/g, "\\'");
+        const safeBanner = (item.banner || '').replace(/'/g, "\\'");
+        const primaryGenre = (item.genres && item.genres.length) ? item.genres[0] : (item.format || 'Anime');
+        const rating = item.rating || '8.8';
+
+        // Quality badge derived from score & format
+        const numRating = parseFloat(rating) || 8.0;
+        let qualityBadge = 'DOLBY';
+        if (numRating >= 9.0) qualityBadge = '4K OLED';
+        else if (numRating >= 8.5) qualityBadge = 'HDR10+';
+
+        // Airing Status Tag
+        let statusTag = 'SIMULCAST';
+        if (item.status === 'RELEASING') {
+          statusTag = item.episodes ? `EP ${item.episodes} AVAILABLE` : 'SIMULCAST';
+        } else if (item.format === 'MOVIE') {
+          statusTag = 'THEATRICAL';
+        } else if (item.status === 'FINISHED') {
+          statusTag = 'SERIES MASTER';
+        } else if (item.status === 'NOT_YET_RELEASED') {
+          statusTag = 'UPCOMING';
         }
 
-        animeGrid.innerHTML = list.map((item, idx) => {
-          const audioParam = activeAudio === 'DUB' ? '&type=dub' : '';
-          const playUrl = `/watch?id=${item.anilistId}&ep=1${audioParam}`;
-          const posterUrl = item.poster || 'Postes/spyfamS3p.jpg';
-          const safeTitle = (item.title || '').replace(/'/g, "\\'");
-          const safePoster = (item.poster || '').replace(/'/g, "\\'");
-          const safeBanner = (item.banner || '').replace(/'/g, "\\'");
-          const primaryGenre = (item.genres && item.genres.length) ? item.genres[0] : (item.format || 'Anime');
-          const rating = item.rating || '8.8';
+        // Watchlist state check
+        const inWatchlist = userWatchlist.some(w => String(w.id || w.showId) === `lunar-${item.anilistId}` || String(w.anilistId) === String(item.anilistId));
+        const bookmarkIcon = inWatchlist ? 'bookmark' : 'bookmark_add';
+        const bookmarkColor = inWatchlist ? 'text-secondary-container' : 'text-on-surface-variant';
+        const staggerDelay = Math.min(idx * 22, 380);
 
-          // Quality badge derived from score & format
-          const numRating = parseFloat(rating) || 8.0;
-          let qualityBadge = 'DOLBY';
-          if (numRating >= 9.0) qualityBadge = '4K OLED';
-          else if (numRating >= 8.5) qualityBadge = 'HDR10+';
-
-          // Airing Status Tag
-          let statusTag = 'SIMULCAST';
-          if (item.status === 'RELEASING') {
-            statusTag = item.episodes ? `EP ${item.episodes} AVAILABLE` : 'SIMULCAST';
-          } else if (item.format === 'MOVIE') {
-            statusTag = 'THEATRICAL';
-          } else if (item.status === 'FINISHED') {
-            statusTag = 'SERIES MASTER';
-          } else if (item.status === 'NOT_YET_RELEASED') {
-            statusTag = 'UPCOMING';
-          }
-
-          // Watchlist state check
-          const inWatchlist = userWatchlist.some(w => String(w.id || w.showId) === `lunar-${item.anilistId}` || String(w.anilistId) === String(item.anilistId));
-          const bookmarkIcon = inWatchlist ? 'bookmark' : 'bookmark_add';
-          const bookmarkColor = inWatchlist ? 'text-secondary-container' : 'text-on-surface-variant';
-          const staggerDelay = Math.min(idx * 22, 380);
-
-          return `
+        return `
           <article class="card-animate-in group flex flex-col rounded-xl overflow-hidden bg-surface-container-low border border-white/[0.06] hover:border-secondary-container/40 transition-all duration-300" style="animation-delay: ${staggerDelay}ms">
             <div class="relative w-full aspect-[2/3] overflow-hidden bg-surface-container-highest cursor-pointer" onclick="window.openShowDetails({ id: 'lunar-${item.anilistId}', anilistId: ${item.anilistId}, title: '${safeTitle}', poster: '${safePoster}', banner: '${safeBanner}', isLunar: true })">
               <img src="${posterUrl}" alt="${safeTitle}" class="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105" loading="lazy" decoding="async" onerror="this.onerror=null; this.src='Postes/spyfamS3p.jpg';">
@@ -2728,431 +2728,431 @@
             </div>
           </article>
         `;
-        }).join('');
+      }).join('');
+    }
+
+    // Quick Watchlist Toggle from Card (Local + Backend sync)
+    window.toggleAnimeWatchlist = async function (anilistId, title, poster, btnEl) {
+      const showId = `lunar-${anilistId}`;
+      let watchlist = [];
+      try {
+        watchlist = JSON.parse(localStorage.getItem('infinx_watchlist') || '[]');
+      } catch (e) { watchlist = []; }
+
+      const existingIdx = watchlist.findIndex(w => String(w.id || w.showId) === String(showId) || String(w.anilistId) === String(anilistId));
+      let isAdded = false;
+
+      if (existingIdx >= 0) {
+        watchlist.splice(existingIdx, 1);
+        isAdded = false;
+      } else {
+        watchlist.unshift({
+          id: showId,
+          showId: showId,
+          anilistId: anilistId,
+          title: title,
+          poster: poster,
+          isLunar: true,
+          addedAt: new Date().toISOString()
+        });
+        isAdded = true;
       }
 
-      // Quick Watchlist Toggle from Card (Local + Backend sync)
-      window.toggleAnimeWatchlist = async function (anilistId, title, poster, btnEl) {
-        const showId = `lunar-${anilistId}`;
-        let watchlist = [];
-        try {
-          watchlist = JSON.parse(localStorage.getItem('infinx_watchlist') || '[]');
-        } catch (e) { watchlist = []; }
+      userWatchlist = watchlist;
+      localStorage.setItem('infinx_watchlist', JSON.stringify(watchlist));
 
-        const existingIdx = watchlist.findIndex(w => String(w.id || w.showId) === String(showId) || String(w.anilistId) === String(anilistId));
-        let isAdded = false;
-
-        if (existingIdx >= 0) {
-          watchlist.splice(existingIdx, 1);
-          isAdded = false;
+      // Visual button update
+      if (btnEl) {
+        const icon = btnEl.querySelector('.material-symbols-outlined') || btnEl;
+        btnEl.classList.add('bookmark-active');
+        setTimeout(() => btnEl.classList.remove('bookmark-active'), 400);
+        if (isAdded) {
+          icon.textContent = 'bookmark';
+          btnEl.classList.add('text-secondary-container');
+          btnEl.classList.remove('text-on-surface-variant');
         } else {
-          watchlist.unshift({
-            id: showId,
-            showId: showId,
-            anilistId: anilistId,
-            title: title,
-            poster: poster,
-            isLunar: true,
-            addedAt: new Date().toISOString()
+          icon.textContent = 'bookmark_add';
+          btnEl.classList.remove('text-secondary-container');
+          btnEl.classList.add('text-on-surface-variant');
+        }
+      }
+
+      showToastNotification(isAdded ? 'Added to Watchlist' : 'Removed from Watchlist');
+
+      // Server synchronization if authenticated
+      const token = localStorage.getItem('infinx_token');
+      if (token) {
+        try {
+          await fetch(`${API_BASE}/user/watchlist`, {
+            method: isAdded ? 'POST' : 'DELETE',
+            headers: {
+              'Authorization': `Bearer ${token}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ showId, title, poster })
           });
-          isAdded = true;
-        }
-
-        userWatchlist = watchlist;
-        localStorage.setItem('infinx_watchlist', JSON.stringify(watchlist));
-
-        // Visual button update
-        if (btnEl) {
-          const icon = btnEl.querySelector('.material-symbols-outlined') || btnEl;
-          btnEl.classList.add('bookmark-active');
-          setTimeout(() => btnEl.classList.remove('bookmark-active'), 400);
-          if (isAdded) {
-            icon.textContent = 'bookmark';
-            btnEl.classList.add('text-secondary-container');
-            btnEl.classList.remove('text-on-surface-variant');
-          } else {
-            icon.textContent = 'bookmark_add';
-            btnEl.classList.remove('text-secondary-container');
-            btnEl.classList.add('text-on-surface-variant');
-          }
-        }
-
-        showToastNotification(isAdded ? 'Added to Watchlist' : 'Removed from Watchlist');
-
-        // Server synchronization if authenticated
-        const token = localStorage.getItem('infinx_token');
-        if (token) {
-          try {
-            await fetch(`${API_BASE}/user/watchlist`, {
-              method: isAdded ? 'POST' : 'DELETE',
-              headers: {
-                'Authorization': `Bearer ${token}`,
-                'Content-Type': 'application/json'
-              },
-              body: JSON.stringify({ showId, title, poster })
-            });
-          } catch (e) {
-            console.warn('Watchlist server sync err:', e);
-          }
-        }
-      };
-
-      // Update Pagination UI
-      function updatePagination(pageInfo) {
-        if (pageIndicator) pageIndicator.textContent = `Page ${currentPage} of ${totalPages || 1}`;
-        if (prevPageBtn) prevPageBtn.disabled = currentPage <= 1;
-        if (nextPageBtn) nextPageBtn.disabled = !pageInfo.hasNextPage && currentPage >= totalPages;
-
-        const telemetryEl = document.getElementById('paginationTelemetry');
-        if (telemetryEl) {
-          const start = ((currentPage - 1) * 24) + 1;
-          const total = pageInfo.total || 0;
-          const end = Math.min(currentPage * 24, total || (currentPage * 24));
-          telemetryEl.textContent = `Displaying records ${start}–${end} of ${total.toLocaleString()}`;
-        }
-
-        if (jumpInput) {
-          jumpInput.max = totalPages || 1;
+        } catch (e) {
+          console.warn('Watchlist server sync err:', e);
         }
       }
+    };
 
-      // Pagination Click Handlers
-      if (prevPageBtn) {
-        prevPageBtn.addEventListener('click', () => {
-          if (currentPage > 1) {
-            currentPage--;
-            loadCatalog();
-            window.scrollTo({ top: 380, behavior: 'smooth' });
-          }
-        });
+    // Update Pagination UI
+    function updatePagination(pageInfo) {
+      if (pageIndicator) pageIndicator.textContent = `Page ${currentPage} of ${totalPages || 1}`;
+      if (prevPageBtn) prevPageBtn.disabled = currentPage <= 1;
+      if (nextPageBtn) nextPageBtn.disabled = !pageInfo.hasNextPage && currentPage >= totalPages;
+
+      const telemetryEl = document.getElementById('paginationTelemetry');
+      if (telemetryEl) {
+        const start = ((currentPage - 1) * 24) + 1;
+        const total = pageInfo.total || 0;
+        const end = Math.min(currentPage * 24, total || (currentPage * 24));
+        telemetryEl.textContent = `Displaying records ${start}–${end} of ${total.toLocaleString()}`;
       }
 
-      if (nextPageBtn) {
-        nextPageBtn.addEventListener('click', () => {
-          if (currentPage < totalPages) {
-            currentPage++;
-            loadCatalog();
-            window.scrollTo({ top: 380, behavior: 'smooth' });
-          }
-        });
+      if (jumpInput) {
+        jumpInput.max = totalPages || 1;
+      }
+    }
+
+    // Pagination Click Handlers
+    if (prevPageBtn) {
+      prevPageBtn.addEventListener('click', () => {
+        if (currentPage > 1) {
+          currentPage--;
+          loadCatalog();
+          window.scrollTo({ top: 380, behavior: 'smooth' });
+        }
+      });
+    }
+
+    if (nextPageBtn) {
+      nextPageBtn.addEventListener('click', () => {
+        if (currentPage < totalPages) {
+          currentPage++;
+          loadCatalog();
+          window.scrollTo({ top: 380, behavior: 'smooth' });
+        }
+      });
+    }
+
+    if (jumpBtn && jumpInput) {
+      jumpBtn.addEventListener('click', () => {
+        const val = parseInt(jumpInput.value);
+        if (val && val >= 1 && val <= totalPages) {
+          currentPage = val;
+          loadCatalog();
+          window.scrollTo({ top: 380, behavior: 'smooth' });
+        }
+      });
+    }
+
+    // Filter Listeners Setup & Synchronization
+    function setupFilterListeners() {
+      let searchTimeout = null;
+      const desktopSearch = document.getElementById('catalogSearchInput');
+      const mobileSearch = document.getElementById('mobileCatalogSearch');
+      const desktopExecute = document.getElementById('catalogExecuteBtn');
+      const mobileExecute = document.getElementById('mobileCatalogExecuteBtn');
+
+      function syncSearch(query) {
+        clearTimeout(searchTimeout);
+        currentFilters.search = query.trim();
+        if (desktopSearch && desktopSearch.value !== query) desktopSearch.value = query;
+        if (mobileSearch && mobileSearch.value !== query) mobileSearch.value = query;
+
+        searchTimeout = setTimeout(() => {
+          currentPage = 1;
+          loadCatalog();
+        }, 280);
       }
 
-      if (jumpBtn && jumpInput) {
-        jumpBtn.addEventListener('click', () => {
-          const val = parseInt(jumpInput.value);
-          if (val && val >= 1 && val <= totalPages) {
-            currentPage = val;
-            loadCatalog();
-            window.scrollTo({ top: 380, behavior: 'smooth' });
-          }
-        });
-      }
-
-      // Filter Listeners Setup & Synchronization
-      function setupFilterListeners() {
-        let searchTimeout = null;
-        const desktopSearch = document.getElementById('catalogSearchInput');
-        const mobileSearch = document.getElementById('mobileCatalogSearch');
-        const desktopExecute = document.getElementById('catalogExecuteBtn');
-        const mobileExecute = document.getElementById('mobileCatalogExecuteBtn');
-
-        function syncSearch(query) {
-          clearTimeout(searchTimeout);
-          currentFilters.search = query.trim();
-          if (desktopSearch && desktopSearch.value !== query) desktopSearch.value = query;
-          if (mobileSearch && mobileSearch.value !== query) mobileSearch.value = query;
-
-          searchTimeout = setTimeout(() => {
+      if (desktopSearch) {
+        desktopSearch.addEventListener('input', (e) => syncSearch(e.target.value));
+        desktopSearch.addEventListener('keydown', (e) => {
+          if (e.key === 'Escape') {
+            desktopSearch.value = '';
+            syncSearch('');
+            desktopSearch.blur();
+          } else if (e.key === 'Enter') {
             currentPage = 1;
             loadCatalog();
-          }, 280);
-        }
-
-        if (desktopSearch) {
-          desktopSearch.addEventListener('input', (e) => syncSearch(e.target.value));
-          desktopSearch.addEventListener('keydown', (e) => {
-            if (e.key === 'Escape') {
-              desktopSearch.value = '';
-              syncSearch('');
-              desktopSearch.blur();
-            } else if (e.key === 'Enter') {
-              currentPage = 1;
-              loadCatalog();
-            }
-          });
-        }
-
-        if (mobileSearch) {
-          mobileSearch.addEventListener('input', (e) => syncSearch(e.target.value));
-          mobileSearch.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter') {
-              currentPage = 1;
-              loadCatalog();
-            }
-          });
-        }
-
-        if (desktopExecute) desktopExecute.addEventListener('click', () => { currentPage = 1; loadCatalog(); });
-        if (mobileExecute) mobileExecute.addEventListener('click', () => { currentPage = 1; loadCatalog(); });
-
-        // Rapid Vector Tags (Clicking a tag filters by genre)
-        document.querySelectorAll('.rapid-tag').forEach(tagBtn => {
-          tagBtn.addEventListener('click', () => {
-            const tag = tagBtn.getAttribute('data-tag');
-            if (tag) {
-              currentFilters.category = '';
-              currentFilters.genre = tag;
-              currentPage = 1;
-              highlightGenrePill(tag);
-              window.history.pushState({}, '', `anime.html?genre=${encodeURIComponent(tag)}`);
-              loadCatalog();
-            }
-          });
+          }
         });
+      }
 
-        // Genre Pills (Both mobile and desktop)
-        document.querySelectorAll('.genre-pill').forEach(pill => {
-          pill.addEventListener('click', () => {
-            const genre = pill.getAttribute('data-genre') || 'all';
+      if (mobileSearch) {
+        mobileSearch.addEventListener('input', (e) => syncSearch(e.target.value));
+        mobileSearch.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            currentPage = 1;
+            loadCatalog();
+          }
+        });
+      }
+
+      if (desktopExecute) desktopExecute.addEventListener('click', () => { currentPage = 1; loadCatalog(); });
+      if (mobileExecute) mobileExecute.addEventListener('click', () => { currentPage = 1; loadCatalog(); });
+
+      // Rapid Vector Tags (Clicking a tag filters by genre)
+      document.querySelectorAll('.rapid-tag').forEach(tagBtn => {
+        tagBtn.addEventListener('click', () => {
+          const tag = tagBtn.getAttribute('data-tag');
+          if (tag) {
             currentFilters.category = '';
-            currentFilters.genre = genre;
+            currentFilters.genre = tag;
             currentPage = 1;
-            highlightGenrePill(genre);
-            if (genre === 'all') {
-              window.history.pushState({}, '', 'anime.html');
-            } else {
-              window.history.pushState({}, '', `anime.html?genre=${encodeURIComponent(genre)}`);
-            }
+            highlightGenrePill(tag);
+            window.history.pushState({}, '', `anime.html?genre=${encodeURIComponent(tag)}`);
             loadCatalog();
-          });
+          }
         });
+      });
 
-        // Season Selector Dropdowns & Pills
-        document.querySelectorAll('.season-filter-select').forEach(sel => {
-          sel.addEventListener('change', function () {
-            currentFilters.season = this.value;
-            document.querySelectorAll('.season-filter-select').forEach(s => s.value = currentFilters.season);
-            currentPage = 1;
-            loadCatalog();
-          });
-        });
-
-        document.querySelectorAll('.season-pill').forEach(pill => {
-          pill.addEventListener('click', () => {
-            const s = pill.getAttribute('data-season') || 'all';
-            const y = pill.getAttribute('data-year') || 'all';
-            currentFilters.season = s;
-            currentFilters.year = y;
-            currentPage = 1;
-
-            document.querySelectorAll('.season-pill').forEach(p => {
-              p.className = 'season-pill px-2.5 py-1 rounded font-label-sm text-[11px] tracking-wider uppercase text-outline hover:text-white hover:bg-surface-container transition-all cursor-pointer';
-            });
-            pill.className = 'season-pill px-2.5 py-1 rounded font-label-sm text-[11px] tracking-wider uppercase bg-secondary-container/20 text-secondary-container shadow-[0_0_10px_rgba(0,240,255,0.3)] font-bold cursor-pointer';
-
-            document.querySelectorAll('.season-filter-select').forEach(sel => sel.value = s);
-            loadCatalog();
-          });
-        });
-
-        // A-Z Bar (Mobile and Desktop)
-        document.querySelectorAll('.az-btn').forEach(btn => {
-          btn.addEventListener('click', () => {
-            const letter = btn.getAttribute('data-letter') || 'all';
-            document.querySelectorAll('.az-btn').forEach(b => {
-              b.className = 'az-btn px-1.5 py-0.5 rounded text-outline hover:text-secondary-container hover:bg-surface-container transition-all cursor-pointer';
-            });
-            btn.className = 'az-btn px-2 py-0.5 rounded bg-secondary-container text-black font-bold shadow-[0_0_8px_rgba(0,240,255,0.4)] cursor-pointer';
-
-            if (letter === 'all') {
-              currentFilters.search = '';
-              if (desktopSearch) desktopSearch.value = '';
-              if (mobileSearch) mobileSearch.value = '';
-            } else {
-              currentFilters.search = letter;
-              if (desktopSearch) desktopSearch.value = letter;
-              if (mobileSearch) mobileSearch.value = letter;
-            }
-            currentPage = 1;
-            loadCatalog();
-          });
-        });
-
-        // Format Filter Dropdown
-        const formatFilter = document.getElementById('formatFilter');
-        if (formatFilter) {
-          formatFilter.addEventListener('change', function () {
-            currentFilters.format = this.value;
-            currentPage = 1;
-            loadCatalog();
-          });
-        }
-
-        // Year Filter Dropdown
-        const yearFilter = document.getElementById('yearFilter');
-        if (yearFilter) {
-          yearFilter.addEventListener('change', function () {
-            currentFilters.year = this.value;
-            currentPage = 1;
-            loadCatalog();
-          });
-        }
-
-        // Status Filter Dropdown
-        const statusFilter = document.getElementById('statusFilter');
-        if (statusFilter) {
-          statusFilter.addEventListener('change', function () {
-            currentFilters.status = this.value;
-            currentPage = 1;
-            loadCatalog();
-          });
-        }
-
-        // Sort Select Dropdowns (Sync mobile and desktop)
-        document.querySelectorAll('.sort-filter-select').forEach(sel => {
-          sel.addEventListener('change', function () {
-            currentFilters.sort = this.value;
-            document.querySelectorAll('.sort-filter-select').forEach(s => s.value = currentFilters.sort);
-            currentPage = 1;
-            loadCatalog();
-          });
-        });
-
-        // Reset Button
-        const resetFiltersBtn = document.getElementById('resetFiltersBtn');
-        if (resetFiltersBtn) {
-          resetFiltersBtn.addEventListener('click', () => {
-            currentFilters = {
-              search: '',
-              category: '',
-              genre: 'all',
-              format: 'all',
-              season: 'all',
-              year: 'all',
-              status: 'all',
-              sort: 'TRENDING_DESC'
-            };
+      // Genre Pills (Both mobile and desktop)
+      document.querySelectorAll('.genre-pill').forEach(pill => {
+        pill.addEventListener('click', () => {
+          const genre = pill.getAttribute('data-genre') || 'all';
+          currentFilters.category = '';
+          currentFilters.genre = genre;
+          currentPage = 1;
+          highlightGenrePill(genre);
+          if (genre === 'all') {
             window.history.pushState({}, '', 'anime.html');
+          } else {
+            window.history.pushState({}, '', `anime.html?genre=${encodeURIComponent(genre)}`);
+          }
+          loadCatalog();
+        });
+      });
 
+      // Season Selector Dropdowns & Pills
+      document.querySelectorAll('.season-filter-select').forEach(sel => {
+        sel.addEventListener('change', function () {
+          currentFilters.season = this.value;
+          document.querySelectorAll('.season-filter-select').forEach(s => s.value = currentFilters.season);
+          currentPage = 1;
+          loadCatalog();
+        });
+      });
+
+      document.querySelectorAll('.season-pill').forEach(pill => {
+        pill.addEventListener('click', () => {
+          const s = pill.getAttribute('data-season') || 'all';
+          const y = pill.getAttribute('data-year') || 'all';
+          currentFilters.season = s;
+          currentFilters.year = y;
+          currentPage = 1;
+
+          document.querySelectorAll('.season-pill').forEach(p => {
+            p.className = 'season-pill px-2.5 py-1 rounded font-label-sm text-[11px] tracking-wider uppercase text-outline hover:text-white hover:bg-surface-container transition-all cursor-pointer';
+          });
+          pill.className = 'season-pill px-2.5 py-1 rounded font-label-sm text-[11px] tracking-wider uppercase bg-secondary-container/20 text-secondary-container shadow-[0_0_10px_rgba(0,240,255,0.3)] font-bold cursor-pointer';
+
+          document.querySelectorAll('.season-filter-select').forEach(sel => sel.value = s);
+          loadCatalog();
+        });
+      });
+
+      // A-Z Bar (Mobile and Desktop)
+      document.querySelectorAll('.az-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const letter = btn.getAttribute('data-letter') || 'all';
+          document.querySelectorAll('.az-btn').forEach(b => {
+            b.className = 'az-btn px-1.5 py-0.5 rounded text-outline hover:text-secondary-container hover:bg-surface-container transition-all cursor-pointer';
+          });
+          btn.className = 'az-btn px-2 py-0.5 rounded bg-secondary-container text-black font-bold shadow-[0_0_8px_rgba(0,240,255,0.4)] cursor-pointer';
+
+          if (letter === 'all') {
+            currentFilters.search = '';
             if (desktopSearch) desktopSearch.value = '';
             if (mobileSearch) mobileSearch.value = '';
-            if (formatFilter) formatFilter.value = 'all';
-            if (yearFilter) yearFilter.value = 'all';
-            if (statusFilter) statusFilter.value = 'all';
-            document.querySelectorAll('.season-filter-select').forEach(s => s.value = 'all');
-            document.querySelectorAll('.sort-filter-select').forEach(s => s.value = 'TRENDING_DESC');
+          } else {
+            currentFilters.search = letter;
+            if (desktopSearch) desktopSearch.value = letter;
+            if (mobileSearch) mobileSearch.value = letter;
+          }
+          currentPage = 1;
+          loadCatalog();
+        });
+      });
 
-            highlightGenrePill('all');
-            currentPage = 1;
-            loadCatalog();
-            showToastNotification('Filters reset to master catalog');
-          });
-        }
-
-        // Quick Tab Pills (Trending, Popular, Top Rated, Upcoming, Movies)
-        document.querySelectorAll('.tab-pill').forEach(btn => {
-          btn.addEventListener('click', () => {
-            document.querySelectorAll('.tab-pill').forEach(b => {
-              b.className = 'tab-pill flex-shrink-0 px-3.5 py-1.5 rounded-full font-label-md text-xs uppercase tracking-wider bg-surface-container-high/80 text-outline hover:text-white hover:bg-surface-container transition-all cursor-pointer';
-            });
-            btn.className = 'tab-pill active flex-shrink-0 px-4 py-1.5 rounded-full font-label-md text-xs uppercase tracking-wider bg-primary-container text-white shadow-[0_0_18px_rgba(255,0,85,0.6)] font-bold transition-all cursor-pointer';
-
-            const tab = btn.getAttribute('data-tab');
-            currentTab = tab;
-            currentFilters.category = '';
-            currentPage = 1;
-
-            if (tab === 'trending') {
-              currentFilters.sort = 'TRENDING_DESC';
-              currentFilters.format = 'all';
-              currentFilters.status = 'all';
-              if (catalogSectionTitle) catalogSectionTitle.innerHTML = `Trending Anime`;
-            } else if (tab === 'popular') {
-              currentFilters.sort = 'POPULARITY_DESC';
-              currentFilters.format = 'all';
-              currentFilters.status = 'all';
-              if (catalogSectionTitle) catalogSectionTitle.innerHTML = `Popular This Season`;
-            } else if (tab === 'top-rated') {
-              currentFilters.sort = 'SCORE_DESC';
-              currentFilters.format = 'all';
-              currentFilters.status = 'all';
-              if (catalogSectionTitle) catalogSectionTitle.innerHTML = `Top Rated of All Time`;
-            } else if (tab === 'upcoming') {
-              currentFilters.sort = 'POPULARITY_DESC';
-              currentFilters.status = 'NOT_YET_RELEASED';
-              if (catalogSectionTitle) catalogSectionTitle.innerHTML = `Upcoming Next Season`;
-            } else if (tab === 'movies') {
-              currentFilters.sort = 'POPULARITY_DESC';
-              currentFilters.format = 'MOVIE';
-              currentFilters.status = 'all';
-              if (catalogSectionTitle) catalogSectionTitle.innerHTML = `Anime Theatrical Masters`;
-            }
-
-            document.querySelectorAll('.sort-filter-select').forEach(s => s.value = currentFilters.sort);
-            if (formatFilter) formatFilter.value = currentFilters.format;
-            loadCatalog();
-          });
+      // Format Filter Dropdown
+      const formatFilter = document.getElementById('formatFilter');
+      if (formatFilter) {
+        formatFilter.addEventListener('change', function () {
+          currentFilters.format = this.value;
+          currentPage = 1;
+          loadCatalog();
         });
       }
 
-      // View Switcher (Grid vs List Layout)
-      function setupLayoutSwitcher() {
-        const gridBtn = document.getElementById('viewGridBtn');
-        const listBtn = document.getElementById('viewListBtn');
-
-        if (gridBtn && listBtn && animeGrid) {
-          gridBtn.addEventListener('click', () => {
-            gridBtn.className = 'p-1.5 rounded bg-secondary-container/20 text-secondary-container shadow-[0_0_8px_rgba(0,240,255,0.3)] transition-all cursor-pointer';
-            listBtn.className = 'p-1.5 rounded text-outline hover:text-white hover:bg-surface-container-high transition-all cursor-pointer';
-            animeGrid.className = 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2.5 sm:gap-space-sm';
-          });
-
-          listBtn.addEventListener('click', () => {
-            listBtn.className = 'p-1.5 rounded bg-secondary-container/20 text-secondary-container shadow-[0_0_8px_rgba(0,240,255,0.3)] transition-all cursor-pointer';
-            gridBtn.className = 'p-1.5 rounded text-outline hover:text-white hover:bg-surface-container-high transition-all cursor-pointer';
-            animeGrid.className = 'grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3';
-          });
-        }
+      // Year Filter Dropdown
+      const yearFilter = document.getElementById('yearFilter');
+      if (yearFilter) {
+        yearFilter.addEventListener('change', function () {
+          currentFilters.year = this.value;
+          currentPage = 1;
+          loadCatalog();
+        });
       }
 
-      // Live Auto-Suggest Header Search & Mobile Search Overlay
-      function setupSearchListeners() {
-        let searchDebounce = null;
+      // Status Filter Dropdown
+      const statusFilter = document.getElementById('statusFilter');
+      if (statusFilter) {
+        statusFilter.addEventListener('change', function () {
+          currentFilters.status = this.value;
+          currentPage = 1;
+          loadCatalog();
+        });
+      }
 
-        async function performLiveSearch(query, targetContainer) {
-          if (!query || query.length < 2) {
-            targetContainer.innerHTML = '';
-            targetContainer.style.display = 'none';
-            return;
+      // Sort Select Dropdowns (Sync mobile and desktop)
+      document.querySelectorAll('.sort-filter-select').forEach(sel => {
+        sel.addEventListener('change', function () {
+          currentFilters.sort = this.value;
+          document.querySelectorAll('.sort-filter-select').forEach(s => s.value = currentFilters.sort);
+          currentPage = 1;
+          loadCatalog();
+        });
+      });
+
+      // Reset Button
+      const resetFiltersBtn = document.getElementById('resetFiltersBtn');
+      if (resetFiltersBtn) {
+        resetFiltersBtn.addEventListener('click', () => {
+          currentFilters = {
+            search: '',
+            category: '',
+            genre: 'all',
+            format: 'all',
+            season: 'all',
+            year: 'all',
+            status: 'all',
+            sort: 'TRENDING_DESC'
+          };
+          window.history.pushState({}, '', 'anime.html');
+
+          if (desktopSearch) desktopSearch.value = '';
+          if (mobileSearch) mobileSearch.value = '';
+          if (formatFilter) formatFilter.value = 'all';
+          if (yearFilter) yearFilter.value = 'all';
+          if (statusFilter) statusFilter.value = 'all';
+          document.querySelectorAll('.season-filter-select').forEach(s => s.value = 'all');
+          document.querySelectorAll('.sort-filter-select').forEach(s => s.value = 'TRENDING_DESC');
+
+          highlightGenrePill('all');
+          currentPage = 1;
+          loadCatalog();
+          showToastNotification('Filters reset to master catalog');
+        });
+      }
+
+      // Quick Tab Pills (Trending, Popular, Top Rated, Upcoming, Movies)
+      document.querySelectorAll('.tab-pill').forEach(btn => {
+        btn.addEventListener('click', () => {
+          document.querySelectorAll('.tab-pill').forEach(b => {
+            b.className = 'tab-pill flex-shrink-0 px-3.5 py-1.5 rounded-full font-label-md text-xs uppercase tracking-wider bg-surface-container-high/80 text-outline hover:text-white hover:bg-surface-container transition-all cursor-pointer';
+          });
+          btn.className = 'tab-pill active flex-shrink-0 px-4 py-1.5 rounded-full font-label-md text-xs uppercase tracking-wider bg-primary-container text-white shadow-[0_0_18px_rgba(255,0,85,0.6)] font-bold transition-all cursor-pointer';
+
+          const tab = btn.getAttribute('data-tab');
+          currentTab = tab;
+          currentFilters.category = '';
+          currentPage = 1;
+
+          if (tab === 'trending') {
+            currentFilters.sort = 'TRENDING_DESC';
+            currentFilters.format = 'all';
+            currentFilters.status = 'all';
+            if (catalogSectionTitle) catalogSectionTitle.innerHTML = `Trending Anime`;
+          } else if (tab === 'popular') {
+            currentFilters.sort = 'POPULARITY_DESC';
+            currentFilters.format = 'all';
+            currentFilters.status = 'all';
+            if (catalogSectionTitle) catalogSectionTitle.innerHTML = `Popular This Season`;
+          } else if (tab === 'top-rated') {
+            currentFilters.sort = 'SCORE_DESC';
+            currentFilters.format = 'all';
+            currentFilters.status = 'all';
+            if (catalogSectionTitle) catalogSectionTitle.innerHTML = `Top Rated of All Time`;
+          } else if (tab === 'upcoming') {
+            currentFilters.sort = 'POPULARITY_DESC';
+            currentFilters.status = 'NOT_YET_RELEASED';
+            if (catalogSectionTitle) catalogSectionTitle.innerHTML = `Upcoming Next Season`;
+          } else if (tab === 'movies') {
+            currentFilters.sort = 'POPULARITY_DESC';
+            currentFilters.format = 'MOVIE';
+            currentFilters.status = 'all';
+            if (catalogSectionTitle) catalogSectionTitle.innerHTML = `Anime Theatrical Masters`;
           }
 
-          try {
-            const res = await fetch(`${API_BASE}/shows/search?q=${encodeURIComponent(query)}`);
-            if (!res.ok) return;
-            const results = await res.json();
+          document.querySelectorAll('.sort-filter-select').forEach(s => s.value = currentFilters.sort);
+          if (formatFilter) formatFilter.value = currentFilters.format;
+          loadCatalog();
+        });
+      });
+    }
 
-            if (!results || results.length === 0) {
-              targetContainer.innerHTML = `
+    // View Switcher (Grid vs List Layout)
+    function setupLayoutSwitcher() {
+      const gridBtn = document.getElementById('viewGridBtn');
+      const listBtn = document.getElementById('viewListBtn');
+
+      if (gridBtn && listBtn && animeGrid) {
+        gridBtn.addEventListener('click', () => {
+          gridBtn.className = 'p-1.5 rounded bg-secondary-container/20 text-secondary-container shadow-[0_0_8px_rgba(0,240,255,0.3)] transition-all cursor-pointer';
+          listBtn.className = 'p-1.5 rounded text-outline hover:text-white hover:bg-surface-container-high transition-all cursor-pointer';
+          animeGrid.className = 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-2.5 sm:gap-space-sm';
+        });
+
+        listBtn.addEventListener('click', () => {
+          listBtn.className = 'p-1.5 rounded bg-secondary-container/20 text-secondary-container shadow-[0_0_8px_rgba(0,240,255,0.3)] transition-all cursor-pointer';
+          gridBtn.className = 'p-1.5 rounded text-outline hover:text-white hover:bg-surface-container-high transition-all cursor-pointer';
+          animeGrid.className = 'grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3';
+        });
+      }
+    }
+
+    // Live Auto-Suggest Header Search & Mobile Search Overlay
+    function setupSearchListeners() {
+      let searchDebounce = null;
+
+      async function performLiveSearch(query, targetContainer) {
+        if (!query || query.length < 2) {
+          targetContainer.innerHTML = '';
+          targetContainer.style.display = 'none';
+          return;
+        }
+
+        try {
+          const res = await fetch(`${API_BASE}/shows/search?q=${encodeURIComponent(query)}`);
+          if (!res.ok) return;
+          const results = await res.json();
+
+          if (!results || results.length === 0) {
+            targetContainer.innerHTML = `
               <div class="p-4 text-center text-outline text-xs">
                 No anime records found for "${query}"
               </div>
             `;
-              targetContainer.style.display = 'block';
-              return;
-            }
+            targetContainer.style.display = 'block';
+            return;
+          }
 
-            const itemsHtml = results.slice(0, 7).map(item => {
-              const posterUrl = (item.poster && (item.poster.startsWith('http://') || item.poster.startsWith('https://')))
-                ? item.poster
-                : window.formatMediaUrl(item.poster);
-              const isAnime = item.isLunar || (typeof item.id === 'string' && item.id.startsWith('lunar-')) || item.anilistId;
-              const badge = isAnime ? 'Anime' : (item.badge || 'HD');
-              const anilistId = item.anilistId || (typeof item.id === 'string' ? item.id.replace('lunar-', '') : item.id);
-              const safeTitle = (item.title || '').replace(/'/g, "\\'");
-              const safePoster = (item.poster || '').replace(/'/g, "\\'");
-              const safeBanner = (item.banner || '').replace(/'/g, "\\'");
+          const itemsHtml = results.slice(0, 7).map(item => {
+            const posterUrl = (item.poster && (item.poster.startsWith('http://') || item.poster.startsWith('https://')))
+              ? item.poster
+              : window.formatMediaUrl(item.poster);
+            const isAnime = item.isLunar || (typeof item.id === 'string' && item.id.startsWith('lunar-')) || item.anilistId;
+            const badge = isAnime ? 'Anime' : (item.badge || 'HD');
+            const anilistId = item.anilistId || (typeof item.id === 'string' ? item.id.replace('lunar-', '') : item.id);
+            const safeTitle = (item.title || '').replace(/'/g, "\\'");
+            const safePoster = (item.poster || '').replace(/'/g, "\\'");
+            const safeBanner = (item.banner || '').replace(/'/g, "\\'");
 
-              return `
+            return `
               <div class="live-search-item" onclick="if(window.openShowDetails) window.openShowDetails({ id: '${item.id}', anilistId: ${anilistId || 'null'}, title: '${safeTitle}', poster: '${safePoster}', banner: '${safeBanner}', isLunar: ${isAnime ? 'true' : 'false'} })">
                 <img src="${posterUrl}" alt="${item.title}" class="live-search-thumb" onerror="this.src='Postes/spyfamS3p.jpg';">
                 <div class="live-search-info">
@@ -3166,105 +3166,103 @@
                 </div>
               </div>
             `;
-            }).join('');
+          }).join('');
 
-            targetContainer.innerHTML = `
+          targetContainer.innerHTML = `
             ${itemsHtml}
-            <div class="live-search-footer" onclick="window.location.href='view.html#search?q=${encodeURIComponent(query)}'">
             <div class="live-search-footer" onclick="window.location.href='anime.html?search=${encodeURIComponent(query)}'">
               View all results for "${query}" <i class="fas fa-arrow-right ml-1"></i>
             </div>
           `;
-            targetContainer.style.display = 'block';
-          } catch (err) {
-            console.warn('Live search error:', err);
-          }
-        }
-
-        // Delegate search listeners for dynamic header elements
-        document.addEventListener('input', function (e) {
-          if (e.target && e.target.id === 'searchInput') {
-            clearTimeout(searchDebounce);
-            const liveDropdown = document.getElementById('liveSearchDropdown');
-            const term = e.target.value.trim();
-            if (liveDropdown) {
-              searchDebounce = setTimeout(() => {
-                performLiveSearch(term, liveDropdown);
-              }, 220);
-            }
-          }
-        });
-
-        document.addEventListener('click', function (e) {
-          const liveDropdown = document.getElementById('liveSearchDropdown');
-          const searchInput = document.getElementById('searchInput');
-          if (liveDropdown && searchInput && !searchInput.contains(e.target) && !liveDropdown.contains(e.target)) {
-            liveDropdown.style.display = 'none';
-          }
-        });
-
-        // Mobile search overlay handlers
-        const mobileSearchOverlay = document.getElementById('mobileSearchOverlay');
-        const closeSearchOverlay = document.getElementById('closeSearchOverlay');
-        const mobileSearchInput = document.getElementById('mobileSearchInput');
-        const mobileSearchResults = document.getElementById('mobileSearchResults');
-        const clearMobileSearch = document.getElementById('clearMobileSearch');
-
-        const openMobileSearch = (e) => {
-          if (e) e.preventDefault();
-          if (mobileSearchOverlay) {
-            mobileSearchOverlay.classList.add('active');
-            if (mobileSearchInput) {
-              setTimeout(() => mobileSearchInput.focus(), 80);
-            }
-          }
-        };
-
-        document.addEventListener('click', function (e) {
-          if (e.target.closest('#mobileHeaderSearchBtn') || e.target.closest('#tabSearch')) {
-            openMobileSearch(e);
-          }
-        });
-
-        if (closeSearchOverlay && mobileSearchOverlay) {
-          closeSearchOverlay.addEventListener('click', () => {
-            mobileSearchOverlay.classList.remove('active');
-          });
-        }
-
-        if (clearMobileSearch && mobileSearchInput) {
-          clearMobileSearch.addEventListener('click', () => {
-            mobileSearchInput.value = '';
-            clearMobileSearch.style.display = 'none';
-            if (mobileSearchResults) mobileSearchResults.innerHTML = '';
-            mobileSearchInput.focus();
-          });
-        }
-
-        if (mobileSearchInput && mobileSearchResults) {
-          mobileSearchInput.addEventListener('input', function () {
-            clearTimeout(searchDebounce);
-            const q = this.value.trim();
-            if (clearMobileSearch) {
-              clearMobileSearch.style.display = q ? 'block' : 'none';
-            }
-            searchDebounce = setTimeout(() => {
-              performLiveSearch(q, mobileSearchResults);
-            }, 220);
-          });
-
-          mobileSearchInput.addEventListener('keyup', function (e) {
-            if (e.key === 'Enter') {
-              const term = this.value.trim();
-              if (term) {
-                if (mobileSearchOverlay) mobileSearchOverlay.classList.remove('active');
-                window.location.href = `view.html#search?q=${encodeURIComponent(term)}`;
-                window.location.href = `anime.html?search=${encodeURIComponent(term)}`;
-              }
-            }
-          });
+          targetContainer.style.display = 'block';
+        } catch (err) {
+          console.warn('Live search error:', err);
         }
       }
+
+      // Delegate search listeners for dynamic header elements
+      document.addEventListener('input', function (e) {
+        if (e.target && e.target.id === 'searchInput') {
+          clearTimeout(searchDebounce);
+          const liveDropdown = document.getElementById('liveSearchDropdown');
+          const term = e.target.value.trim();
+          if (liveDropdown) {
+            searchDebounce = setTimeout(() => {
+              performLiveSearch(term, liveDropdown);
+            }, 220);
+          }
+        }
+      });
+
+      document.addEventListener('click', function (e) {
+        const liveDropdown = document.getElementById('liveSearchDropdown');
+        const searchInput = document.getElementById('searchInput');
+        if (liveDropdown && searchInput && !searchInput.contains(e.target) && !liveDropdown.contains(e.target)) {
+          liveDropdown.style.display = 'none';
+        }
+      });
+
+      // Mobile search overlay handlers
+      const mobileSearchOverlay = document.getElementById('mobileSearchOverlay');
+      const closeSearchOverlay = document.getElementById('closeSearchOverlay');
+      const mobileSearchInput = document.getElementById('mobileSearchInput');
+      const mobileSearchResults = document.getElementById('mobileSearchResults');
+      const clearMobileSearch = document.getElementById('clearMobileSearch');
+
+      const openMobileSearch = (e) => {
+        if (e) e.preventDefault();
+        if (mobileSearchOverlay) {
+          mobileSearchOverlay.classList.add('active');
+          if (mobileSearchInput) {
+            setTimeout(() => mobileSearchInput.focus(), 80);
+          }
+        }
+      };
+
+      document.addEventListener('click', function (e) {
+        if (e.target.closest('#mobileHeaderSearchBtn') || e.target.closest('#tabSearch')) {
+          openMobileSearch(e);
+        }
+      });
+
+      if (closeSearchOverlay && mobileSearchOverlay) {
+        closeSearchOverlay.addEventListener('click', () => {
+          mobileSearchOverlay.classList.remove('active');
+        });
+      }
+
+      if (clearMobileSearch && mobileSearchInput) {
+        clearMobileSearch.addEventListener('click', () => {
+          mobileSearchInput.value = '';
+          clearMobileSearch.style.display = 'none';
+          if (mobileSearchResults) mobileSearchResults.innerHTML = '';
+          mobileSearchInput.focus();
+        });
+      }
+
+      if (mobileSearchInput && mobileSearchResults) {
+        mobileSearchInput.addEventListener('input', function () {
+          clearTimeout(searchDebounce);
+          const q = this.value.trim();
+          if (clearMobileSearch) {
+            clearMobileSearch.style.display = q ? 'block' : 'none';
+          }
+          searchDebounce = setTimeout(() => {
+            performLiveSearch(q, mobileSearchResults);
+          }, 220);
+        });
+
+        mobileSearchInput.addEventListener('keyup', function (e) {
+          if (e.key === 'Enter') {
+            const term = this.value.trim();
+            if (term) {
+              if (mobileSearchOverlay) mobileSearchOverlay.classList.remove('active');
+              window.location.href = `anime.html?search=${encodeURIComponent(term)}`;
+            }
+          }
+        });
+      }
+    }
   </script>
 
   <!-- Swiper JS Engine for Touch Sliders -->

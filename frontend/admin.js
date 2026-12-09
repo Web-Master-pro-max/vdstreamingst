@@ -1,5 +1,22 @@
 
-const API_BASE = '/api';
+const getLocalBackend = () => {
+    const saved = localStorage.getItem('infinx_server_url');
+    if (saved && !saved.startsWith('file:')) return saved.replace(/\/$/, '');
+    if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') {
+        return 'http://localhost:8000';
+    }
+    return '';
+};
+const DEFAULT_BACKEND = getLocalBackend();
+const isHttps = window.location.protocol === 'https:';
+const hasCustomServer = !!localStorage.getItem('infinx_server_url');
+const isLocalDevStaticPort = ['5000', '5500', '3000', '5173'].includes(window.location.port);
+const SERVER_ORIGIN = (isHttps && !hasCustomServer)
+    ? ''
+    : ((window.location.protocol === 'file:' || window.location.origin === 'null' || isLocalDevStaticPort || (!isHttps && hasCustomServer))
+        ? DEFAULT_BACKEND
+        : '');
+const API_BASE = `${SERVER_ORIGIN}/api`;
 let taskPollInterval = null;
 
 function escapeHtml(str) {
@@ -16,10 +33,10 @@ window.formatMediaUrl = function (url) {
     const fallback = 'https://images.unsplash.com/photo-1578662996442-48f60103fc96?w=200';
     if (!url) return fallback;
     if (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('data:')) return url;
-    if (url.startsWith('/uploads/')) return url;
-    if (url.startsWith('posters/') || url.startsWith('banners/')) return `/uploads/${url}`;
-    if (!url.includes('/')) return `/uploads/posters/${url}`;
-    return url.startsWith('/') ? url : `/${url}`;
+    if (url.startsWith('/uploads/')) return `${SERVER_ORIGIN}${url}`;
+    if (url.startsWith('posters/') || url.startsWith('banners/')) return `${SERVER_ORIGIN}/uploads/${url}`;
+    if (!url.includes('/')) return `${SERVER_ORIGIN}/uploads/posters/${url}`;
+    return url.startsWith('/') ? `${SERVER_ORIGIN}${url}` : `${SERVER_ORIGIN}/${url}`;
 };
 
 // Authorization & Guards
@@ -37,7 +54,7 @@ document.addEventListener('DOMContentLoaded', function () {
     if (window.location.hostname.includes('vercel.app')) {
         const vercelNotice = document.createElement('div');
         vercelNotice.style.cssText = 'background: rgba(255,165,0,0.15); border: 1px solid #ffa500; padding: 12px 18px; border-radius: 8px; margin-bottom: 20px; color: #ffb703; font-size: 1rem; font-family: Outfit, sans-serif;';
-        vercelNotice.innerHTML = `<i class="fas fa-info-circle" style="margin-right: 8px;"></i> <strong>Uploading Video Files:</strong> Vercel restricts proxy uploads to 4.5MB. To upload full-length MKV/MP4 video files, open the EC2 Admin Portal at <a href="http://13.61.84.121:8000/admin.html" target="_blank" style="color: #fff; text-decoration: underline; font-weight: bold;">http://13.61.84.121:8000/admin.html</a>!`;
+        vercelNotice.innerHTML = `<i class="fas fa-info-circle" style="margin-right: 8px;"></i> <strong>Vercel Proxy Mode:</strong> Uploads are split into 3MB chunks to stay under Vercel's 4.5MB limit. For fastest multi-GB video uploads, you can also open the direct EC2 Admin Portal at <a href="http://16.179.30.197:8000/admin.html" target="_blank" style="color: #fff; text-decoration: underline; font-weight: bold;">http://16.179.30.197:8000/admin.html</a>.`;
         const uploadPanel = document.getElementById('uploadPanel') || document.getElementById('uploadEpisodePanel');
         if (uploadPanel) uploadPanel.insertBefore(vercelNotice, uploadPanel.firstChild);
     }
@@ -56,12 +73,17 @@ document.addEventListener('DOMContentLoaded', function () {
             const targetEl = document.getElementById(targetPanel);
             if (targetEl) targetEl.classList.add('active');
 
+            if (targetPanel !== 'taskPanel' && taskPollInterval) {
+                clearInterval(taskPollInterval);
+                taskPollInterval = null;
+            }
+
             loadDashboardStats();
 
             if (targetPanel === 'uploadEpisodePanel') {
                 loadShowsList();
                 loadStorageSettings();
-            } else if (targetPanel === 'addShowPanel') {
+            } else if (targetPanel === 'addShowPanel' || targetPanel === 'createShowPanel') {
                 loadCategoriesList();
             } else if (targetPanel === 'managePanel') {
                 fetchManageShows();
@@ -144,7 +166,20 @@ document.addEventListener('DOMContentLoaded', function () {
     if (episodeVideoFileInput) {
         episodeVideoFileInput.addEventListener('change', function () {
             const label = document.getElementById('videoLabel');
-            if (label) label.textContent = this.files[0] ? `Selected: ${this.files[0].name}` : 'Select high quality MKV/MP4 stream file';
+            const f = this.files[0];
+            if (label) {
+                if (f) {
+                    const sizeMB = f.size / (1024 * 1024);
+                    const sizeLabel = sizeMB >= 1024 ? `${(sizeMB / 1024).toFixed(2)} GB` : `${sizeMB.toFixed(1)} MB`;
+                    label.textContent = `Selected: ${f.name} (${sizeLabel})`;
+                } else {
+                    label.textContent = 'Select high quality MKV/MP4 stream file';
+                }
+            }
+            const resumeArea = document.getElementById('resumeUploadActionArea');
+            const container = document.getElementById('uploadProgressContainer');
+            if (resumeArea) resumeArea.style.display = 'none';
+            if (container) container.style.display = 'none';
         });
     }
 
@@ -199,6 +234,7 @@ document.addEventListener('DOMContentLoaded', function () {
     loadCategoriesList();
     loadShowsList();
     loadDashboardStats();
+    fetchManageShows();
 });
 
 // Fetch categories to populate show creation selector
@@ -209,7 +245,7 @@ async function loadCategoriesList() {
             const data = await res.json();
             const categoriesSelect = document.getElementById('showCategories');
             if (categoriesSelect && Array.isArray(data)) {
-                categoriesSelect.innerHTML = data.map(c => `<option value="${c.id}">${c.name}</option>`).join('');
+                categoriesSelect.innerHTML = data.map(c => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join('');
             }
         }
     } catch (e) {
@@ -217,29 +253,25 @@ async function loadCategoriesList() {
     }
 }
 
-// Fetch shows to populate episode parent selector
+// Fetch all shows (including category-less shows) to populate episode parent selector
 async function loadShowsList() {
     try {
-        const res = await fetch(`${API_BASE}/shows/categories`);
+        const token = localStorage.getItem('infinx_token');
+        let res = await fetch(`${API_BASE}/admin/shows`, {
+            headers: { 'Authorization': `Bearer ${token}` }
+        });
+        if (!res.ok) {
+            res = await fetch(`${API_BASE}/shows`);
+        }
         if (res.ok) {
-            const categories = await res.json();
+            const showsList = await res.json();
             const episodeShowSelect = document.getElementById('episodeShow');
 
-            if (episodeShowSelect && Array.isArray(categories)) {
-                // Flatten shows
-                let showsList = [];
-                categories.forEach(cat => {
-                    if (Array.isArray(cat.shows)) {
-                        cat.shows.forEach(show => {
-                            if (!showsList.find(s => s.id === show.id)) {
-                                showsList.push(show);
-                            }
-                        });
-                    }
-                });
-
+            if (episodeShowSelect && Array.isArray(showsList)) {
+                const currentVal = episodeShowSelect.value;
                 episodeShowSelect.innerHTML = `<option value="">-- Choose Anime --</option>` +
-                    showsList.map(s => `<option value="${s.id}" data-type="${s.type || 'series'}">${s.title}</option>`).join('');
+                    showsList.map(s => `<option value="${s.id}" data-type="${s.type || 'series'}">${escapeHtml(s.title)}</option>`).join('');
+                if (currentVal) episodeShowSelect.value = currentVal;
             }
         }
     } catch (e) {
@@ -378,6 +410,8 @@ function uploadChunkXHR(token, uploadId, chunkIndex, totalChunks, chunkBlob, onP
         formData.append('totalChunks', totalChunks.toString());
         formData.append('chunk', chunkBlob, `chunk_${chunkIndex}`);
 
+        xhr.timeout = 120000; // 2 minutes per chunk
+
         xhr.upload.onprogress = function (e) {
             if (e.lengthComputable && onProgress) {
                 onProgress(e.loaded, e.total);
@@ -388,12 +422,29 @@ function uploadChunkXHR(token, uploadId, chunkIndex, totalChunks, chunkBlob, onP
             if (xhr.status >= 200 && xhr.status < 300) {
                 resolve();
             } else {
-                reject(new Error(`HTTP ${xhr.status}`));
+                let serverMsg = `HTTP ${xhr.status}`;
+                try {
+                    const parsed = JSON.parse(xhr.responseText || '{}');
+                    if (parsed.error) serverMsg = `${parsed.error} (HTTP ${xhr.status})`;
+                } catch (e) { }
+                const err = new Error(serverMsg);
+                err.status = xhr.status;
+                reject(err);
             }
         };
 
         xhr.onerror = function () {
             reject(new Error('Network connection error uploading chunk'));
+        };
+
+        xhr.ontimeout = function () {
+            reject(new Error('Chunk upload timed out'));
+        };
+
+        xhr.onabort = function () {
+            const err = new Error('Upload aborted');
+            err.status = 0;
+            reject(err);
         };
 
         xhr.open('POST', `${API_BASE}/admin/upload-chunk`, true);
@@ -424,7 +475,7 @@ async function handleUploadEpisode(isResume = false) {
 
     const showId = document.getElementById('episodeShow').value;
     const episodeNumber = parseInt(document.getElementById('episodeNumber').value, 10);
-    const title = document.getElementById('episodeTitle').value;
+    const title = (document.getElementById('episodeTitle').value || '').trim();
     const videoFileInput = document.getElementById('episodeVideoFile');
     const videoFile = videoFileInput ? videoFileInput.files[0] : null;
 
@@ -433,7 +484,7 @@ async function handleUploadEpisode(isResume = false) {
         return;
     }
 
-    if (!showId || !episodeNumber || !title) {
+    if (!showId || !episodeNumber || episodeNumber < 1 || !title) {
         alert('Please fill in all show and episode details.');
         return;
     }
@@ -455,10 +506,17 @@ async function handleUploadEpisode(isResume = false) {
     }
 
     const token = localStorage.getItem('infinx_token');
-    const CHUNK_SIZE = 5 * 1024 * 1024; // 5MB chunks
-    const totalChunks = Math.ceil(videoFile.size / CHUNK_SIZE);
-    const sanitizeName = videoFile.name.replace(/[^a-zA-Z0-9]/g, '');
-    const uploadId = `ep_${showId}_${episodeNumber}_${videoFile.size}_${sanitizeName}`;
+    if (!token) {
+        btn.disabled = false;
+        alert('Authentication token missing. Please log in again as Admin.');
+        window.location.href = 'login.html';
+        return;
+    }
+
+    const CHUNK_SIZE = 3 * 1024 * 1024; // 3MB chunks (fits safely under Vercel 4.5MB proxy limit)
+    const totalChunks = Math.max(1, Math.ceil(videoFile.size / CHUNK_SIZE));
+    const sanitizeName = (videoFile.name.replace(/[^a-zA-Z0-9]/g, '') || 'video').slice(0, 60);
+    const uploadId = `ep_${showId}_${episodeNumber}_${videoFile.size}_${CHUNK_SIZE}_${sanitizeName}`;
 
     try {
         // 1. Query server for already saved chunk indices
@@ -466,29 +524,34 @@ async function handleUploadEpisode(isResume = false) {
             headers: { 'Authorization': `Bearer ${token}` }
         });
 
+        if (statusRes.status === 401 || statusRes.status === 403) {
+            const authErr = await statusRes.json().catch(() => ({}));
+            throw new Error(authErr.error || 'Admin session expired. Please log in again.');
+        }
+
         let uploadedChunks = [];
         if (statusRes.ok) {
             const statusData = await statusRes.json();
-            uploadedChunks = statusData.uploadedChunks || [];
+            uploadedChunks = (statusData.uploadedChunks || []).filter(idx => idx >= 0 && idx < totalChunks);
         }
 
         // Initial base bytes already saved from previous session
         let sessionBaseBytes = 0;
         uploadedChunks.forEach(idx => {
             const chunkSizeThis = Math.min(CHUNK_SIZE, videoFile.size - (idx * CHUNK_SIZE));
-            sessionBaseBytes += chunkSizeThis;
+            if (chunkSizeThis > 0) sessionBaseBytes += chunkSizeThis;
         });
 
         let sessionStartTime = Date.now();
 
         // Update progress initially if resuming
         if (uploadedChunks.length > 0) {
-            const initPercent = Math.min(100, Math.round((sessionBaseBytes / videoFile.size) * 100));
+            const initPercent = Math.min(100, Math.round((sessionBaseBytes / Math.max(1, videoFile.size)) * 100));
             bar1.style.width = `${initPercent}%`;
             text1.textContent = `Resuming from ${initPercent}% (${uploadedChunks.length}/${totalChunks} chunks)...`;
         }
 
-        // 2. Build queue of missing chunks & launch parallel worker pool (3x to 5x faster upload)
+        // 2. Build queue of missing chunks & launch parallel worker pool
         const missingChunks = [];
         for (let i = 0; i < totalChunks; i++) {
             if (!uploadedChunks.includes(i)) {
@@ -503,7 +566,7 @@ async function handleUploadEpisode(isResume = false) {
             Object.values(chunkProgressMap).forEach(b => bytesUploadedInSession += b);
 
             const currentTotalUploaded = sessionBaseBytes + bytesUploadedInSession;
-            const currentPercent = Math.min(100, Math.round((currentTotalUploaded / videoFile.size) * 100));
+            const currentPercent = Math.min(100, Math.round((currentTotalUploaded / Math.max(1, videoFile.size)) * 100));
             bar1.style.width = `${currentPercent}%`;
 
             const elapsedSec = (Date.now() - sessionStartTime) / 1000;
@@ -512,7 +575,7 @@ async function handleUploadEpisode(isResume = false) {
             const speedMBps = (speedBytesPerSec / (1024 * 1024)).toFixed(1);
             const speedStr = speedMBps >= 1.0 ? `${speedMBps} MB/s` : `${Math.round(speedBytesPerSec / 1024)} KB/s`;
 
-            const remainingBytes = videoFile.size - currentTotalUploaded;
+            const remainingBytes = Math.max(0, videoFile.size - currentTotalUploaded);
             const etaSec = speedBytesPerSec > 0 ? remainingBytes / speedBytesPerSec : 0;
 
             text1.textContent = `${currentPercent}% (${speedStr} • ${formatEtaText(etaSec)})`;
@@ -545,11 +608,16 @@ async function handleUploadEpisode(isResume = false) {
                         uploadedChunks.push(chunkIndex);
                     } catch (err) {
                         console.warn(`Chunk ${chunkIndex} attempt ${attempts} failed:`, err);
+                        // Do not retry non-retryable auth/client errors
+                        if (err.status && [400, 401, 403, 404, 413].includes(err.status)) {
+                            workerError = err;
+                            break;
+                        }
                         await new Promise(r => setTimeout(r, 1000));
                     }
                 }
 
-                if (!chunkSuccess) {
+                if (!chunkSuccess && !workerError) {
                     workerError = new Error(`Network connection dropped at Chunk ${chunkIndex + 1} of ${totalChunks}.`);
                     break;
                 }
@@ -600,6 +668,10 @@ async function handleUploadEpisode(isResume = false) {
             btn.disabled = false;
             alert('Episode video uploaded & reassembled successfully! HLS Transcoding dispatched.');
             document.getElementById('uploadEpisodeForm').reset();
+            const epNumInput = document.getElementById('episodeNumber');
+            const epTitleInput = document.getElementById('episodeTitle');
+            if (epNumInput) epNumInput.disabled = false;
+            if (epTitleInput) epTitleInput.disabled = false;
             document.getElementById('videoLabel').textContent = 'Select high quality MKV/MP4 stream file';
             container.style.display = 'none';
 
@@ -611,8 +683,15 @@ async function handleUploadEpisode(isResume = false) {
             document.getElementById('taskPanel').classList.add('active');
             fetchTasks();
         } else {
-            const errorData = await finalizeRes.json();
-            throw new Error(errorData.error || 'Failed to finalize chunked video upload.');
+            const rawErr = await finalizeRes.text();
+            let errMsg = `HTTP ${finalizeRes.status}`;
+            try {
+                const parsedErr = JSON.parse(rawErr);
+                if (parsedErr.error) errMsg = parsedErr.error;
+            } catch (e) {
+                if (rawErr) errMsg = rawErr.slice(0, 200);
+            }
+            throw new Error(errMsg || 'Failed to finalize chunked video upload.');
         }
     } catch (err) {
         console.error('Upload Error:', err);
@@ -680,7 +759,7 @@ function renderTranscodeProgress(task) {
             barGradient = 'linear-gradient(90deg, #e74c3c, #c0392b)';
             statusColor = '#e74c3c';
             iconClass = 'fa-exclamation-triangle';
-            const errSnippet = data.error || (data.speed && data.speed !== '0' && data.speed !== '0x' && data.speed !== 'Done' ? data.speed : 'Transcode failed');
+            const errSnippet = data.error || (data.speed && data.speed !== '0' && data.speed !== '0x' && data.speed !== '0 MB/s' && data.speed !== 'Done' ? data.speed : 'Failed');
             statusLabel = `<span title="${escapeHtml(errSnippet)}" style="cursor: help;">Failed</span>`;
         } else if (st === 'PROCESSING') {
             barGradient = activeGradient;
@@ -694,7 +773,7 @@ function renderTranscodeProgress(task) {
             statusLabel = `${percent}%${metaText}`;
         }
 
-        const errDetailHtml = (st === 'FAILED' && (data.error || (data.speed && data.speed !== 'Failed' && data.speed !== '0x' && data.speed !== 'Done'))) ? `
+        const errDetailHtml = (st === 'FAILED' && (data.error || (data.speed && data.speed !== 'Failed' && data.speed !== '0' && data.speed !== '0x' && data.speed !== '0 MB/s' && data.speed !== 'Done'))) ? `
                     <div style="font-size: 0.8rem; color: #ff7675; margin-top: 4px; line-height: 1.3; background: rgba(231,76,60,0.12); padding: 3px 6px; border-radius: 4px; border: 1px solid rgba(231,76,60,0.3); word-break: break-all;">
                         <i class="fas fa-exclamation-circle"></i> ${escapeHtml(data.error || data.speed)}
                     </div>
@@ -718,7 +797,7 @@ function renderTranscodeProgress(task) {
                 `;
     }
 
-    const isLocal = task.videoUrl ? task.videoUrl.startsWith('/uploads') : false;
+    const isLocal = (stageObj.storageType === 'local') || (task.videoUrl ? task.videoUrl.startsWith('/uploads') : false);
     const stage3Label = isLocal ? '3. Local Storage' : '3. S3 Cloud Upload';
     const stage3Icon = isLocal ? 'fa-laptop' : 'fa-cloud-upload-alt';
     const stage3Gradient = isLocal ? 'linear-gradient(90deg, #00a8ff, #0097e6)' : 'linear-gradient(90deg, #9b59b6, #8e44ad)';
@@ -793,8 +872,9 @@ async function fetchTasks() {
                 const timeText = new Date(task.updatedAt).toLocaleString();
                 const showTitle = task.show ? task.show.title : `Show #${task.showId}`;
                 const isLocal = task.videoUrl ? task.videoUrl.startsWith('/uploads') : false;
+                const resolvedVideoHref = task.videoUrl ? (task.videoUrl.startsWith('/') ? `${SERVER_ORIGIN}${task.videoUrl}` : task.videoUrl) : '';
                 const storageBadge = task.videoUrl ? (isLocal ? `<span style="font-size: 0.85rem; padding: 2px 6px; background: rgba(0,168,255,0.15); color: var(--secondary); border: 1px solid var(--secondary); border-radius: 4px; margin-left: 6px;"><i class="fas fa-laptop"></i> Local</span>` : `<span style="font-size: 0.85rem; padding: 2px 6px; background: rgba(255,0,85,0.15); color: var(--primary); border: 1px solid var(--primary); border-radius: 4px; margin-left: 6px;"><i class="fas fa-cloud"></i> S3</span>`) : '';
-                const masterLink = task.videoUrl ? `<a href="${task.videoUrl}" target="_blank" style="color: var(--secondary); text-decoration: none; font-weight: 500;"><i class="fas fa-external-link-alt"></i> master.m3u8</a>${storageBadge}` : `<span style="color: var(--gray-text);">Not ready</span>`;
+                const masterLink = task.videoUrl ? `<a href="${resolvedVideoHref}" target="_blank" style="color: var(--secondary); text-decoration: none; font-weight: 500;"><i class="fas fa-external-link-alt"></i> master.m3u8</a>${storageBadge}` : `<span style="color: var(--gray-text);">Not ready</span>`;
 
                 const actionBtnsHtml = statusUpper !== 'COMPLETED' ? `
                             <div style="display: flex; flex-direction: column; gap: 4px; margin-top: 6px;">
@@ -926,21 +1006,17 @@ async function fetchManageShows() {
             `;
 
     try {
-        const res = await fetch(`${API_BASE}/shows/categories`);
+        const token = localStorage.getItem('infinx_token');
+        let res = await fetch(`${API_BASE}/admin/shows`, {
+            headers: { 'Authorization': `Bearer ${token}` }
+        });
+        if (!res.ok) {
+            res = await fetch(`${API_BASE}/shows`);
+        }
         if (res.ok) {
-            const categories = await res.json();
+            const showsList = await res.json();
 
-            // Flatten shows list
-            let showsList = [];
-            categories.forEach(cat => {
-                cat.shows.forEach(show => {
-                    if (!showsList.find(s => s.id === show.id)) {
-                        showsList.push(show);
-                    }
-                });
-            });
-
-            if (showsList.length === 0) {
+            if (!Array.isArray(showsList) || showsList.length === 0) {
                 tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; color: var(--gray-text);">No shows registered yet.</td></tr>`;
                 return;
             }
@@ -2307,7 +2383,10 @@ async function loadTrendingAnimeForBanner() {
     // ======= VIDEO STORAGE MANAGEMENT & CONFIGURATION =======
     async function loadStorageSettings() {
         try {
-            const res = await fetch(`${API_BASE}/settings`);
+            const token = localStorage.getItem('infinx_token');
+            const res = await fetch(`${API_BASE}/settings`, {
+                headers: token ? { 'Authorization': `Bearer ${token}` } : {}
+            });
             if (!res.ok) return;
             const data = await res.json();
 

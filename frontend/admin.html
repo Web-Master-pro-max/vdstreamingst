@@ -363,7 +363,7 @@
             border: 1px solid var(--gray-border);
             border-radius: var(--radius-sm);
             padding: 12px 16px;
-            color: rgb(0, 0, 0);
+            color: #f3f3f6;
             font-size: 1.4rem;
             font-family: 'Poppins', sans-serif;
             outline: none;
@@ -987,6 +987,7 @@
         input[type="number"],
         input[type="password"],
         input[type="email"],
+        input[type="url"],
         select,
         textarea {
             background: #0e0e11 !important;
@@ -1320,7 +1321,7 @@
             <!-- =====================================================================
            EXISTING FUNCTIONAL PANELS (100% Intact with Restyled Aesthetics)
            ===================================================================== -->
-            <div id="createShowPanel" class="content-panel active">
+            <div id="createShowPanel" class="content-panel">
                 <div class="panel-header">
                     <h2 class="panel-title">Add New Anime / Show</h2>
                     <p class="panel-desc">Register a new media listing, define categories, and upload its banner poster
@@ -1502,9 +1503,9 @@
                                     </label>
                                     <div style="display: flex; gap: 10px; flex-wrap: wrap;">
                                         <input type="text" id="uploadLocalPathInput"
-                                            placeholder="Default: ./uploads (or /mnt/d/anime_storage)"
+                                            placeholder="Default: ./uploads (or D:\anime_storage)"
                                             style="font-size: 1.3rem; flex: 1; min-width: 200px;">
-                                        <button type="button" onclick="setUploadPathPreset('/mnt/d/anime_storage')"
+                                        <button type="button" onclick="setUploadPathPreset('D:\\anime_storage')"
                                             class="btn-back"
                                             style="padding: 6px 12px; font-size: 1.1rem; white-space: nowrap;"><i
                                                 class="fab fa-windows"></i> D: Drive</button>
@@ -1530,11 +1531,11 @@
                             </div>
 
                             <div class="form-group full-width">
-                                <label>Select Video File (MKV, MP4)</label>
+                                <label>Select Video File (MKV, MP4, MOV, AVI, WEBM)</label>
                                 <div class="file-upload-wrapper">
                                     <i class="fas fa-video"></i>
                                     <p id="videoLabel">Select high quality MKV/MP4 stream file</p>
-                                    <input type="file" id="episodeVideoFile" accept=".mkv,.mp4" required>
+                                    <input type="file" id="episodeVideoFile" accept=".mkv,.mp4,.mov,.avi,.webm,.m4v,video/*" required>
                                 </div>
                             </div>
                         </div>
@@ -1651,7 +1652,7 @@
             </div>
 
             <!-- PANEL: MANAGE CATALOG -->
-            <div id="managePanel" class="content-panel">
+            <div id="managePanel" class="content-panel active">
                 <div class="panel-header">
                     <h2 class="panel-title">Manage Anime & Catalog</h2>
                     <p class="panel-desc">View existing database shows, review and manage their episodes, or delete

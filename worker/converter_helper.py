@@ -1,5 +1,6 @@
 import os
 import sys
+import re
 import shutil
 import subprocess
 import json
@@ -9,8 +10,22 @@ import time
 
 # Force UTF-8 encoding on standard output/error to prevent charmap encoding crashes on Windows
 if sys.platform == 'win32':
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
-    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8')
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
+    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
+
+def normalize_platform_path(input_path):
+    if not input_path or not isinstance(input_path, str):
+        return ""
+    trimmed = input_path.strip()
+    if not trimmed:
+        return ""
+    if sys.platform == 'win32':
+        m = re.match(r'^/mnt/([a-zA-Z])(?:/(.*))?$', trimmed)
+        if m:
+            drive = m.group(1).upper()
+            rest = (m.group(2) or '').replace('/', '\\')
+            return f"{drive}:\\{rest}"
+    return trimmed
 
 # Automatically append local bin paths to system PATH for Windows native transcoding fallback
 local_bin_paths = [
@@ -51,23 +66,27 @@ def report_progress(episode_id, stage, percent, speed="0", eta=0, status="PROCES
     secret = os.getenv("WORKER_WEBHOOK_SECRET", "infinx_webhook_shared_secret_2026")
     url = f"{backend_url}/api/webhooks/transcode-status"
     
-    is_failed = (stage == "FAILED" or status == "FAILED")
+    is_transcode_failed = (stage == "FAILED")
+    is_upload_failed = (stage == "UPLOAD_FAILED")
+    is_failed = (is_transcode_failed or is_upload_failed or status == "FAILED")
     speed_str = str(speed) if speed else "0"
     
     stage_details = {
+        "storageType": (storage_type or os.getenv("STORAGE_TYPE", "local")).lower().strip(),
         "uploadServer": { "percent": 100, "speed": "Done", "eta": 0, "status": "COMPLETED" },
         "transcoding": {
-            "percent": round(percent, 1) if stage == "TRANSCODING" else (100 if stage in ["UPLOADING_S3", "COMPLETED"] else 0),
-            "speed": speed_str if stage == "TRANSCODING" else ("Done" if stage in ["UPLOADING_S3", "COMPLETED"] else (speed_str if is_failed else "0x")),
+            "percent": round(percent, 1) if stage == "TRANSCODING" else (100 if stage in ["UPLOADING_S3", "COMPLETED", "UPLOAD_FAILED"] else 0),
+            "speed": speed_str if stage == "TRANSCODING" else ("Done" if stage in ["UPLOADING_S3", "COMPLETED", "UPLOAD_FAILED"] else (speed_str if is_transcode_failed else "0x")),
             "eta": eta if stage == "TRANSCODING" else 0,
-            "status": "PROCESSING" if stage == "TRANSCODING" else ("COMPLETED" if stage in ["UPLOADING_S3", "COMPLETED"] else ("FAILED" if is_failed else "PENDING")),
-            "error": error if is_failed else None
+            "status": "PROCESSING" if stage == "TRANSCODING" else ("COMPLETED" if stage in ["UPLOADING_S3", "COMPLETED", "UPLOAD_FAILED"] else ("FAILED" if is_transcode_failed else "PENDING")),
+            "error": error if is_transcode_failed else None
         },
         "uploadS3": {
             "percent": round(percent, 1) if stage == "UPLOADING_S3" else (100 if stage == "COMPLETED" else 0),
-            "speed": speed_str if stage == "UPLOADING_S3" else ("Done" if stage == "COMPLETED" else "0 MB/s"),
+            "speed": speed_str if stage == "UPLOADING_S3" else ("Done" if stage == "COMPLETED" else (speed_str if is_upload_failed else "0 MB/s")),
             "eta": eta if stage == "UPLOADING_S3" else 0,
-            "status": "PROCESSING" if stage == "UPLOADING_S3" else ("COMPLETED" if stage == "COMPLETED" else "PENDING")
+            "status": "PROCESSING" if stage == "UPLOADING_S3" else ("COMPLETED" if stage == "COMPLETED" else ("FAILED" if is_upload_failed else "PENDING")),
+            "error": error if is_upload_failed else None
         }
     }
     
@@ -108,7 +127,7 @@ def report_progress(episode_id, stage, percent, speed="0", eta=0, status="PROCES
 
 def run_cmd(cmd):
     print(f"\nRunning: {' '.join(cmd)}")
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode != 0:
         print(f"❌ Command failed: {result.stderr}")
         raise Exception(f"Subprocess command failed with code {result.returncode}. Error: {result.stderr}")
@@ -122,7 +141,7 @@ def get_video_duration(input_file):
         input_file
     ]
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if res.returncode == 0 and res.stdout.strip():
             return float(res.stdout.strip())
     except Exception as e:
@@ -137,7 +156,7 @@ def probe_streams(input_file):
         "-show_streams",
         input_file
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode != 0:
          raise Exception(f"ffprobe failed to probe streams: {result.stderr}")
          
@@ -191,7 +210,7 @@ def extract_subtitles(input_file, subtitle_streams, output_dir):
                 output
             ]
             try:
-                res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+                res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
                 if res.returncode == 0 and os.path.exists(output) and os.path.getsize(output) > 0:
                     sub_item = dict(sub)
                     sub_item["uri"] = out_vtt_name
@@ -216,7 +235,7 @@ def probe_video_dimensions(input_file):
         input_file
     ]
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if res.returncode == 0 and res.stdout.strip():
             info = json.loads(res.stdout)
             streams = info.get("streams", [])
@@ -314,7 +333,7 @@ def detect_best_encoder():
     try:
         res = subprocess.run(
             ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=duration=0.5:size=320x240:rate=10", "-c:v", "h264_nvenc", "-f", "null", "-"],
-            capture_output=True, text=True, timeout=5
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5
         )
         if res.returncode == 0:
             print("🚀 Hardware Acceleration Detected: NVIDIA NVENC (h264_nvenc) - Ultra Fast")
@@ -327,7 +346,7 @@ def detect_best_encoder():
     try:
         res = subprocess.run(
             ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=duration=0.5:size=320x240:rate=10", "-c:v", "h264_amf", "-f", "null", "-"],
-            capture_output=True, text=True, timeout=5
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5
         )
         if res.returncode == 0:
             print("🚀 Hardware Acceleration Detected: AMD AMF (h264_amf) - Ultra Fast")
@@ -341,7 +360,140 @@ def detect_best_encoder():
     _DETECTED_ENCODER = "libx264"
     return _DETECTED_ENCODER
 
-def create_video_hls(input_file, output_dir, total_duration=0.0, episode_id=None, source_w=None, source_h=None):
+def _build_video_args(encoder, rendition):
+    r_name = rendition["name"]
+    if encoder == "h264_nvenc":
+        return [
+            "-c:v", "h264_nvenc",
+            "-preset", os.getenv("NVENC_PRESET", "p4"),
+            "-tune", "hq",
+            "-rc:v", "vbr",
+            "-cq:v", "23" if r_name in ["1080p", "720p"] else "24",
+            "-b:v", "0",
+            "-maxrate", rendition["maxrate"],
+            "-bufsize", rendition["bufsize"],
+            "-pix_fmt", "yuv420p"
+        ]
+    elif encoder == "h264_amf":
+        return [
+            "-c:v", "h264_amf",
+            "-quality", "speed",
+            "-rc", "vbr_latency",
+            "-b:v", rendition["bitrate"],
+            "-maxrate", rendition["maxrate"],
+            "-bufsize", rendition["bufsize"],
+            "-pix_fmt", "yuv420p"
+        ]
+    cpu_preset = os.getenv("TRANSCODE_CPU_PRESET", "veryfast")
+    cpu_threads = os.getenv("TRANSCODE_CPU_THREADS", "0")
+    return [
+        "-c:v", "libx264",
+        "-preset", cpu_preset,
+        "-threads", cpu_threads,
+        "-crf", "23" if r_name in ["1080p", "720p"] else "24",
+        "-maxrate", rendition["maxrate"],
+        "-bufsize", rendition["bufsize"],
+        "-pix_fmt", "yuv420p"
+    ]
+
+def _run_ffmpeg_rendition(input_file, output_dir, rendition, encoder, total_duration, base_pct, accumulated_out_time, total_pipeline_start, num_renditions, episode_id, storage_type):
+    r_name = rendition["name"]
+    r_weight = rendition["norm_weight"]
+    r_out_playlist = os.path.join(output_dir, rendition["playlist"])
+    r_out_segment = os.path.join(output_dir, rendition["segment_prefix"])
+    stderr_log_path = os.path.join(output_dir, f"ffmpeg_{r_name}_err.log")
+    stderr_file = open(stderr_log_path, "w", encoding="utf-8", errors="ignore")
+
+    scale_filter = f"scale=w={rendition['width']}:h={rendition['height']}:force_original_aspect_ratio=decrease,scale=trunc(iw/16)*16:trunc(ih/16)*16"
+    video_args = _build_video_args(encoder, rendition)
+
+    cmd = [
+        "ffmpeg",
+        "-progress", "pipe:1",
+        "-nostats",
+        "-i", input_file,
+        "-avoid_negative_ts", "make_zero",
+        "-fflags", "+genpts",
+        "-map", "0:v:0",
+        "-vf", scale_filter
+    ] + video_args + [
+        "-force_key_frames", "expr:gte(t,n_forced*6)",
+        "-f", "hls",
+        "-hls_time", "6",
+        "-hls_playlist_type", "vod",
+        "-hls_segment_filename", r_out_segment,
+        "-y",
+        r_out_playlist
+    ]
+
+    print(f"Running: {' '.join(cmd)}")
+    process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=stderr_file, text=True, encoding="utf-8", errors="replace", bufsize=1)
+
+    last_report_time = 0.0
+    current_out_time_sec = 0.0
+    speed_val = "1.0x"
+
+    try:
+        while True:
+            line = process.stdout.readline()
+            if not line and process.poll() is not None:
+                break
+            if not line:
+                continue
+            line = line.strip()
+            if "=" in line:
+                parts = line.split("=", 1)
+                key = parts[0].strip()
+                val = parts[1].strip()
+
+                if key in ("out_time_us", "out_time_ms"):
+                    try:
+                        current_out_time_sec = float(val) / 1000000.0
+                    except ValueError:
+                        pass
+                elif key == "out_time":
+                    try:
+                        h, m, s = val.split(":")
+                        current_out_time_sec = float(h)*3600 + float(m)*60 + float(s)
+                    except Exception:
+                        pass
+                elif key == "speed":
+                    speed_val = val.strip()
+
+                now = time.time()
+                if (now - last_report_time) >= 1.0:
+                    last_report_time = now
+                    if total_duration > 0:
+                        rendition_pct = min(100.0, max(0.0, (current_out_time_sec / total_duration) * 100))
+                        composite_pct = min(99.0, max(0.1, base_pct + (rendition_pct * r_weight)))
+                        total_elapsed = max(0.1, now - total_pipeline_start)
+                        effective_speed = (accumulated_out_time + current_out_time_sec) / total_elapsed
+                        total_target_seconds = total_duration * num_renditions
+                        rem_seconds = max(0, total_target_seconds - (accumulated_out_time + current_out_time_sec))
+                        eta = int(rem_seconds / effective_speed) if effective_speed > 0 else 0
+                        speed_display = f"{r_name} - {speed_val if speed_val != 'N/A' else f'{effective_speed:.1f}x'}"
+                    else:
+                        composite_pct = min(99.0, base_pct + 10.0)
+                        speed_display = f"{r_name} - 1.0x"
+                        eta = 0
+
+                    if episode_id:
+                        report_progress(episode_id, stage="TRANSCODING", percent=composite_pct, speed=speed_display, eta=eta, storage_type=storage_type)
+    finally:
+        stderr_file.close()
+
+    rc = process.poll()
+    err_snippet = ""
+    if rc != 0 and os.path.exists(stderr_log_path):
+        try:
+            with open(stderr_log_path, "r", encoding="utf-8", errors="ignore") as f:
+                err_lines = [l.strip() for l in f.readlines() if l.strip()]
+                err_snippet = " ".join(err_lines[-5:]) if err_lines else ""
+        except Exception:
+            pass
+    return rc, err_snippet
+
+def create_video_hls(input_file, output_dir, total_duration=0.0, episode_id=None, source_w=None, source_h=None, storage_type=None):
     if not source_w or not source_h:
         source_w, source_h = probe_video_dimensions(input_file)
         
@@ -378,137 +530,22 @@ def create_video_hls(input_file, output_dir, total_duration=0.0, episode_id=None
         r_name = rendition["name"]
         r_weight = rendition["norm_weight"]
         base_pct = accumulated_percent
-        r_out_playlist = os.path.join(output_dir, rendition["playlist"])
-        r_out_segment = os.path.join(output_dir, rendition["segment_prefix"])
-        stderr_log_path = os.path.join(output_dir, f"ffmpeg_{r_name}_err.log")
-        stderr_file = open(stderr_log_path, "w", encoding="utf-8", errors="ignore")
-        
-        # Proportional scale preserving original aspect ratio with strict 16-pixel alignment for mobile hardware decoders
-        scale_filter = f"scale=w={rendition['width']}:h={rendition['height']}:force_original_aspect_ratio=decrease,scale=trunc(iw/16)*16:trunc(ih/16)*16"
-        
-        # Configure video encoder parameters according to detected hardware
-        if encoder == "h264_nvenc":
-            video_args = [
-                "-c:v", "h264_nvenc",
-                "-preset", os.getenv("NVENC_PRESET", "p4"),
-                "-tune", "hq",
-                "-rc:v", "vbr",
-                "-cq:v", "23" if r_name in ["1080p", "720p"] else "24",
-                "-b:v", "0",
-                "-maxrate", rendition["maxrate"],
-                "-bufsize", rendition["bufsize"],
-                "-pix_fmt", "yuv420p"
-            ]
-        elif encoder == "h264_amf":
-            video_args = [
-                "-c:v", "h264_amf",
-                "-quality", "speed",
-                "-rc", "vbr_latency",
-                "-b:v", rendition["bitrate"],
-                "-maxrate", rendition["maxrate"],
-                "-bufsize", rendition["bufsize"],
-                "-pix_fmt", "yuv420p"
-            ]
-        else:
-            cpu_preset = os.getenv("TRANSCODE_CPU_PRESET", "veryfast")
-            cpu_threads = os.getenv("TRANSCODE_CPU_THREADS", "0")
-            video_args = [
-                "-c:v", "libx264",
-                "-preset", cpu_preset,
-                "-threads", cpu_threads,
-                "-crf", "23" if r_name in ["1080p", "720p"] else "24",
-                "-maxrate", rendition["maxrate"],
-                "-bufsize", rendition["bufsize"],
-                "-pix_fmt", "yuv420p"
-            ]
-
-        cmd = [
-            "ffmpeg",
-            "-progress", "pipe:1",
-            "-nostats",
-            "-i", input_file,
-            "-avoid_negative_ts", "make_zero",
-            "-fflags", "+genpts",
-            "-map", "0:v:0",
-            "-vf", scale_filter
-        ] + video_args + [
-            "-force_key_frames", "expr:gte(t,n_forced*6)",
-            "-f", "hls",
-            "-hls_time", "6",
-            "-hls_playlist_type", "vod",
-            "-hls_segment_filename", r_out_segment,
-            "-y",
-            r_out_playlist
-        ]
-        
         print(f"\n🎬 [{idx+1}/{len(active_renditions)}] Transcoding {r_name} ({rendition['width']}x{rendition['height']}) with {encoder}...")
-        print(f"Running: {' '.join(cmd)}")
-        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=stderr_file, text=True, bufsize=1)
-        
-        r_start_time = time.time()
-        last_report_time = 0.0
-        current_out_time_sec = 0.0
-        speed_val = "1.0x"
-        
-        try:
-            while True:
-                line = process.stdout.readline()
-                if not line and process.poll() is not None:
-                    break
-                if not line:
-                    continue
-                line = line.strip()
-                if "=" in line:
-                    parts = line.split("=", 1)
-                    key = parts[0].strip()
-                    val = parts[1].strip()
-                    
-                    if key in ("out_time_us", "out_time_ms"):
-                        try:
-                            current_out_time_sec = float(val) / 1000000.0
-                        except ValueError:
-                            pass
-                    elif key == "out_time":
-                        try:
-                            h, m, s = val.split(":")
-                            current_out_time_sec = float(h)*3600 + float(m)*60 + float(s)
-                        except Exception:
-                            pass
-                    elif key == "speed":
-                        speed_val = val.strip()
-                        
-                    now = time.time()
-                    if (now - last_report_time) >= 1.0:
-                        last_report_time = now
-                        if total_duration > 0:
-                            rendition_pct = min(100.0, max(0.0, (current_out_time_sec / total_duration) * 100))
-                            composite_pct = min(99.0, max(0.1, base_pct + (rendition_pct * r_weight)))
-                            total_elapsed = max(0.1, now - total_pipeline_start)
-                            effective_speed = (accumulated_out_time + current_out_time_sec) / total_elapsed
-                            total_target_seconds = total_duration * len(active_renditions)
-                            rem_seconds = max(0, total_target_seconds - (accumulated_out_time + current_out_time_sec))
-                            eta = int(rem_seconds / effective_speed) if effective_speed > 0 else 0
-                            speed_display = f"{r_name} - {speed_val if speed_val != 'N/A' else f'{effective_speed:.1f}x'}"
-                        else:
-                            composite_pct = min(99.0, base_pct + 10.0)
-                            speed_display = f"{r_name} - 1.0x"
-                            eta = 0
-                            
-                        if episode_id:
-                            report_progress(episode_id, stage="TRANSCODING", percent=composite_pct, speed=speed_display, eta=eta)
-        finally:
-            stderr_file.close()
-            
-        rc = process.poll()
+
+        rc, err_snippet = _run_ffmpeg_rendition(
+            input_file, output_dir, rendition, encoder,
+            total_duration, base_pct, accumulated_out_time, total_pipeline_start,
+            len(active_renditions), episode_id, storage_type
+        )
+        if rc != 0 and encoder != "libx264":
+            print(f"⚠️ Hardware encoder {encoder} failed for {r_name} (code {rc}): {err_snippet}. Falling back to CPU libx264...")
+            encoder = "libx264"
+            rc, err_snippet = _run_ffmpeg_rendition(
+                input_file, output_dir, rendition, encoder,
+                total_duration, base_pct, accumulated_out_time, total_pipeline_start,
+                len(active_renditions), episode_id, storage_type
+            )
         if rc != 0:
-            err_snippet = ""
-            if os.path.exists(stderr_log_path):
-                try:
-                    with open(stderr_log_path, "r", encoding="utf-8", errors="ignore") as f:
-                        err_lines = [l.strip() for l in f.readlines() if l.strip()]
-                        err_snippet = " ".join(err_lines[-5:]) if err_lines else ""
-                except Exception:
-                    pass
             raise Exception(f"FFmpeg {r_name} transcode failed (code {rc}): {err_snippet}")
             
         accumulated_percent += (r_weight * 100)
@@ -516,10 +553,10 @@ def create_video_hls(input_file, output_dir, total_duration=0.0, episode_id=None
         successful_renditions.append(rendition)
         print(f"✅ Finished {r_name} rendition successfully!")
         if episode_id:
-            report_progress(episode_id, stage="TRANSCODING", percent=min(99.0, accumulated_percent), speed=f"{r_name} done", eta=0)
+            report_progress(episode_id, stage="TRANSCODING", percent=min(99.0, accumulated_percent), speed=f"{r_name} done", eta=0, storage_type=storage_type)
 
     if episode_id:
-        report_progress(episode_id, stage="TRANSCODING", percent=100.0, speed="Video Done", eta=0)
+        report_progress(episode_id, stage="TRANSCODING", percent=100.0, speed="Video Done", eta=0, storage_type=storage_type)
 
     # Maintain backward compatibility for legacy callers expecting video.m3u8
     if successful_renditions:
@@ -558,7 +595,7 @@ def create_audio_hls(input_file, audio_streams, output_dir):
             ]
             try:
                 print(f"\nTranscoding audio track #{i} with {map_arg}...")
-                res = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+                res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900)
                 if res.returncode == 0 and os.path.exists(out_m3u8):
                     audio_item = dict(audio)
                     audio_item["uri"] = out_m3u8_name
@@ -705,7 +742,7 @@ def upload_to_s3(local_dir, s3_prefix, bucket_name, aws_access_key, aws_secret_k
     print(f"Uploading {len(all_files)} files ({total_bytes / (1024*1024):.2f} MB) from {local_dir} to s3://{bucket_name}/{s3_prefix} ...")
     
     if episode_id:
-        report_progress(episode_id, stage="UPLOADING_S3", percent=0.1, speed="0 MB/s", eta=0)
+        report_progress(episode_id, stage="UPLOADING_S3", percent=0.1, speed="0 MB/s", eta=0, storage_type="s3")
 
     for local_path, file, file_size in all_files:
         relative_path = os.path.relpath(local_path, local_dir)
@@ -726,7 +763,7 @@ def upload_to_s3(local_dir, s3_prefix, bucket_name, aws_access_key, aws_secret_k
                     eta = int(rem_bytes / speed_bps) if speed_bps > 0 else 0
                     speed_str = f"{speed_mbps:.1f} MB/s" if speed_mbps >= 1.0 else f"{(speed_bps / 1024):.0f} KB/s"
                     if ep_id:
-                        report_progress(ep_id, stage="UPLOADING_S3", percent=percent, speed=speed_str, eta=eta)
+                        report_progress(ep_id, stage="UPLOADING_S3", percent=percent, speed=speed_str, eta=eta, storage_type="s3")
             return callback
 
         s3.upload_file(
@@ -739,18 +776,19 @@ def upload_to_s3(local_dir, s3_prefix, bucket_name, aws_access_key, aws_secret_k
         print(f"Uploaded {file} as {content_type}")
 
     if episode_id:
-        report_progress(episode_id, stage="UPLOADING_S3", percent=100.0, speed="Done", eta=0)
+        report_progress(episode_id, stage="UPLOADING_S3", percent=100.0, speed="Done", eta=0, storage_type="s3")
 
 def get_uploads_dir(storage_path_override=None):
-    custom = storage_path_override or os.getenv("LOCAL_STORAGE_PATH")
-    if custom and custom.strip():
-        resolved = os.path.abspath(custom.strip())
+    custom = normalize_platform_path(storage_path_override or os.getenv("LOCAL_STORAGE_PATH"))
+    if custom:
+        resolved = os.path.abspath(custom)
         if not os.path.exists(resolved):
             try:
                 os.makedirs(resolved, exist_ok=True)
             except Exception as e:
                 print(f"Warning: Could not create custom storage directory {resolved}: {e}", file=sys.stderr)
-        return resolved
+        if os.path.exists(resolved):
+            return resolved
     if os.path.exists("/app/uploads"):
         return "/app/uploads"
     default_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "uploads")
@@ -765,6 +803,7 @@ def transcode_and_upload(source_path, episode_id, show_id, s3_folder_key, storag
     3. Saves generated files to laptop local storage (or uploads to S3 if STORAGE_TYPE=s3)
     4. Cleans up local temp files
     """
+    storage_type = (storage_type_override or os.getenv("STORAGE_TYPE", "local")).lower().strip()
     uploads_dir = get_uploads_dir(storage_path_override)
     unique_suffix = f"{episode_id}_{int(time.time()*1000)}_{os.getpid()}"
     temp_output_dir = os.path.join(uploads_dir, f"transcode_{unique_suffix}")
@@ -775,6 +814,7 @@ def transcode_and_upload(source_path, episode_id, show_id, s3_folder_key, storag
     os.makedirs(temp_output_dir, exist_ok=True)
     
     transcode_success = False
+    transcoding_done = False
     try:
         print(f"🔍 Probing source video duration & streams: {source_path}")
         duration = get_video_duration(source_path)
@@ -783,8 +823,8 @@ def transcode_and_upload(source_path, episode_id, show_id, s3_folder_key, storag
         audio_streams, subtitle_streams = probe_streams(source_path)
         
         print(f"🎵 Transcoding video to multi-quality HLS ladder (Duration: {duration:.1f}s)...")
-        report_progress(episode_id, stage="TRANSCODING", percent=0.1, speed="Starting...", eta=0)
-        valid_renditions = create_video_hls(source_path, temp_output_dir, total_duration=duration, episode_id=episode_id, source_w=source_w, source_h=source_h)
+        report_progress(episode_id, stage="TRANSCODING", percent=0.1, speed="Starting...", eta=0, storage_type=storage_type)
+        valid_renditions = create_video_hls(source_path, temp_output_dir, total_duration=duration, episode_id=episode_id, source_w=source_w, source_h=source_h, storage_type=storage_type)
         
         print(f"🔊 Transcoding audio tracks ({len(audio_streams)} found)...")
         valid_audios = create_audio_hls(source_path, audio_streams, temp_output_dir)
@@ -798,9 +838,8 @@ def transcode_and_upload(source_path, episode_id, show_id, s3_folder_key, storag
         create_master(valid_audios, valid_subs, valid_renditions, temp_output_dir)
         
         # Report Transcoding completed
-        report_progress(episode_id, stage="TRANSCODING", percent=100, speed="Done", eta=0)
-        
-        storage_type = (storage_type_override or os.getenv("STORAGE_TYPE", "local")).lower().strip()
+        transcoding_done = True
+        report_progress(episode_id, stage="TRANSCODING", percent=100, speed="Done", eta=0, storage_type=storage_type)
         
         if storage_type == "s3":
             # AWS S3 Settings from environment
@@ -821,7 +860,7 @@ def transcode_and_upload(source_path, episode_id, show_id, s3_folder_key, storag
         else:
             # LOCAL STORAGE MODE (Stores directly on laptop's local disk)
             print(f"💾 Saving HLS streams directly to laptop local storage (Target: {uploads_dir})...")
-            report_progress(episode_id, stage="UPLOADING_S3", percent=50, speed="Saving local files...", eta=0)
+            report_progress(episode_id, stage="UPLOADING_S3", percent=50, speed="Saving local files...", eta=0, storage_type="local")
             
             clean_folder_key = s3_folder_key.strip('/').replace('\\', '/')
             # e.g., videos/show_1/ep_2
@@ -842,18 +881,19 @@ def transcode_and_upload(source_path, episode_id, show_id, s3_folder_key, storag
                     shutil.copy2(s, d)
                     
             print(f"✅ All HLS stream files successfully saved to: {final_dest_dir}")
-            report_progress(episode_id, stage="UPLOADING_S3", percent=100, speed="Saved to disk", eta=0)
+            report_progress(episode_id, stage="UPLOADING_S3", percent=100, speed="Saved to disk", eta=0, storage_type="local")
             
             playback_url = f"/uploads/{clean_folder_key}/master.m3u8"
             
-        report_progress(episode_id, stage="COMPLETED", percent=100, speed="Done", eta=0, status="COMPLETED", video_url=playback_url)
+        report_progress(episode_id, stage="COMPLETED", percent=100, speed="Done", eta=0, status="COMPLETED", video_url=playback_url, storage_type=storage_type)
         transcode_success = True
         return playback_url
         
     except Exception as e:
         err_msg = str(e)
         print(f"❌ Transcode Pipeline Error: {err_msg}", file=sys.stderr)
-        report_progress(episode_id, stage="FAILED", percent=0, speed=err_msg[:80], eta=0, status="FAILED", error=err_msg)
+        fail_stage = "UPLOAD_FAILED" if transcoding_done else "FAILED"
+        report_progress(episode_id, stage=fail_stage, percent=0, speed=err_msg[:80], eta=0, status="FAILED", error=err_msg, storage_type=storage_type)
         raise e
     finally:
         # Cleanup temp transcode directory

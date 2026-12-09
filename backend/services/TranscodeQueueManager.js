@@ -1,8 +1,8 @@
-const { spawn } = require('child_process');
+const { spawn, execSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const { PrismaClient } = require('@prisma/client');
-const { getUploadsDir } = require('../s3');
+const { getUploadsDir, getAllUploadRoots, normalizePlatformPath } = require('../s3');
 const redis = require('../redis');
 const prisma = new PrismaClient();
 
@@ -141,12 +141,15 @@ class TranscodeQueueManager {
     }
 
     // Immediately mark as PROCESSING in DB
+    const effectiveStorageType = (storageType || process.env.STORAGE_TYPE || 'local').toLowerCase().trim();
+    const effectiveLocalPath = normalizePlatformPath(localStoragePath || process.env.LOCAL_STORAGE_PATH || '');
     try {
       await prisma.episode.update({
         where: { id: episodeId },
         data: {
           transcodeStatus: 'PROCESSING',
           stageDetails: JSON.stringify({
+            storageType: effectiveStorageType,
             uploadServer: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' },
             transcoding: { percent: 0.1, speed: '1.0x', eta: 0, status: 'PROCESSING' },
             uploadS3: { percent: 0, speed: '0 MB/s', eta: 0, status: 'PENDING' }
@@ -164,12 +167,9 @@ class TranscodeQueueManager {
     const customEnv = { ...process.env };
     customEnv.BACKEND_URL = process.env.BACKEND_URL || `http://127.0.0.1:${process.env.PORT || 8000}`;
     customEnv.WORKER_WEBHOOK_SECRET = process.env.WORKER_WEBHOOK_SECRET || 'infinx_webhook_shared_secret_2026';
-
-    if (storageType) {
-      customEnv.STORAGE_TYPE = storageType;
-    }
-    if (localStoragePath) {
-      customEnv.LOCAL_STORAGE_PATH = localStoragePath;
+    customEnv.STORAGE_TYPE = effectiveStorageType;
+    if (effectiveLocalPath) {
+      customEnv.LOCAL_STORAGE_PATH = effectiveLocalPath;
     }
 
     // Platform-safe PATH delimiter (':' on Linux/WSL, ';' on Windows)
@@ -183,8 +183,8 @@ class TranscodeQueueManager {
       episodeId.toString(),
       showId.toString(),
       s3FolderKey,
-      storageType || process.env.STORAGE_TYPE || 'local',
-      localStoragePath || process.env.LOCAL_STORAGE_PATH || ''
+      effectiveStorageType,
+      effectiveLocalPath
     ];
 
     console.log(`[QueueManager] Spawning: ${pythonExecutable} ${scriptPath}`);
@@ -194,6 +194,7 @@ class TranscodeQueueManager {
         env: customEnv,
         shell: false
       });
+      this.activeChildProcess = child;
 
       // Safety timeout: By default, wall-clock timeout is disabled (0 / null)
       // so long movie or series transcodes (6-7+ hours) can run to completion.
@@ -204,15 +205,14 @@ class TranscodeQueueManager {
         console.log(`⏱️ [QueueManager] Maximum job watchdog configured for ${timeoutHours} hours.`);
         this.currentJobTimeout = setTimeout(async () => {
           console.error(`⏱️ [QueueManager] Configured transcode timeout (${timeoutHours}h) reached for Episode ${episodeId}. Terminating process...`);
-          if (this.activeChildProcess) {
-            try { this.activeChildProcess.kill('SIGKILL'); } catch (e) { }
-          }
+          this.killActiveChild();
           try {
             await prisma.episode.update({
               where: { id: episodeId },
               data: {
                 transcodeStatus: 'FAILED',
                 stageDetails: JSON.stringify({
+                  storageType: effectiveStorageType,
                   uploadServer: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' },
                   transcoding: { percent: 0, speed: `Exceeded ${timeoutHours}h timeout`, eta: 0, status: 'FAILED', error: `Transcode exceeded configured timeout of ${timeoutHours} hours` },
                   uploadS3: { percent: 0, speed: '0 MB/s', eta: 0, status: 'FAILED' }
@@ -234,15 +234,14 @@ class TranscodeQueueManager {
         if (inactivityTimer) clearTimeout(inactivityTimer);
         inactivityTimer = setTimeout(async () => {
           console.error(`⚠️ [QueueManager] Inactivity watchdog: Transcoder for Episode ${episodeId} produced no output for 30 minutes. Terminating frozen process...`);
-          if (this.activeChildProcess) {
-            try { this.activeChildProcess.kill('SIGKILL'); } catch (e) { }
-          }
+          this.killActiveChild();
           try {
             await prisma.episode.update({
               where: { id: episodeId },
               data: {
                 transcodeStatus: 'FAILED',
                 stageDetails: JSON.stringify({
+                  storageType: effectiveStorageType,
                   uploadServer: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' },
                   transcoding: { percent: 0, speed: 'Hung (30m silence)', eta: 0, status: 'FAILED', error: 'Transcoder produced no output for 30 minutes' },
                   uploadS3: { percent: 0, speed: '0 MB/s', eta: 0, status: 'FAILED' }
@@ -289,6 +288,7 @@ class TranscodeQueueManager {
               data: {
                 transcodeStatus: 'PROCESSING',
                 stageDetails: JSON.stringify({
+                  storageType: effectiveStorageType,
                   uploadServer: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' },
                   transcoding: { percent: pct, speed: spd, eta: 0, status: 'PROCESSING' },
                   uploadS3: { percent: 0, speed: '0 MB/s', eta: 0, status: 'PENDING' }
@@ -305,6 +305,7 @@ class TranscodeQueueManager {
               data: {
                 transcodeStatus: 'PROCESSING',
                 stageDetails: JSON.stringify({
+                  storageType: effectiveStorageType,
                   uploadServer: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' },
                   transcoding: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' },
                   uploadS3: { percent: pct, speed: spd, eta: 0, status: 'PROCESSING' }
@@ -396,6 +397,7 @@ class TranscodeQueueManager {
               transcodeStatus: 'COMPLETED',
               videoUrl: playbackUrl,
               stageDetails: JSON.stringify({
+                storageType: effectiveStorageType,
                 uploadServer: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' },
                 transcoding: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' },
                 uploadS3: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' }
@@ -437,6 +439,7 @@ class TranscodeQueueManager {
         try {
           const ep = await prisma.episode.findUnique({ where: { id: episodeId } });
           let stageObj = {
+            storageType: effectiveStorageType,
             uploadServer: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' },
             transcoding: { percent: 0, speed: lastErr.substring(0, 80), eta: 0, status: 'FAILED', error: lastErr },
             uploadS3: { percent: 0, speed: '0 MB/s', eta: 0, status: 'PENDING' }
@@ -444,10 +447,19 @@ class TranscodeQueueManager {
           if (ep && ep.stageDetails) {
             try {
               const prev = JSON.parse(ep.stageDetails);
-              stageObj = {
-                ...prev,
-                transcoding: { ...prev.transcoding, status: 'FAILED', speed: lastErr.substring(0, 80), error: lastErr }
-              };
+              if (prev.transcoding && prev.transcoding.status === 'COMPLETED') {
+                stageObj = {
+                  ...prev,
+                  storageType: prev.storageType || effectiveStorageType,
+                  uploadS3: { ...(prev.uploadS3 || {}), status: 'FAILED', speed: lastErr.substring(0, 80), error: lastErr }
+                };
+              } else {
+                stageObj = {
+                  ...prev,
+                  storageType: prev.storageType || effectiveStorageType,
+                  transcoding: { ...(prev.transcoding || {}), status: 'FAILED', speed: lastErr.substring(0, 80), error: lastErr }
+                };
+              }
             } catch (e) { }
           }
           await prisma.episode.update({
@@ -547,6 +559,20 @@ class TranscodeQueueManager {
     return { success: true, message: `Episode ${episodeId} queue resumed.` };
   }
 
+  killActiveChild() {
+    if (!this.activeChildProcess) return;
+    const pid = this.activeChildProcess.pid;
+    try {
+      if (process.platform === 'win32' && pid) {
+        execSync(`taskkill /pid ${pid} /T /F`, { stdio: 'ignore' });
+      } else {
+        this.activeChildProcess.kill('SIGKILL');
+      }
+    } catch (e) {
+      try { this.activeChildProcess.kill(); } catch (_) { }
+    }
+  }
+
   /**
    * Stop / Cancel running or queued transcoding job.
    */
@@ -559,11 +585,7 @@ class TranscodeQueueManager {
         clearTimeout(this.currentJobTimeout);
         this.currentJobTimeout = null;
       }
-      if (this.activeChildProcess) {
-        try {
-          this.activeChildProcess.kill('SIGKILL');
-        } catch (e) { }
-      }
+      this.killActiveChild();
       try {
         await prisma.episode.update({
           where: { id: episodeId },
@@ -645,8 +667,7 @@ class TranscodeQueueManager {
       if (pendingEpisodes.length === 0) return;
 
       console.log(`[QueueManager] Found ${pendingEpisodes.length} unfinished episodes in database. Checking source files...`);
-      const uploadsDir = getUploadsDir();
-      const rawDir = path.join(uploadsDir, 'temp_raw');
+      const uploadRoots = getAllUploadRoots();
 
       for (const ep of pendingEpisodes) {
         // 1. If videoUrl already exists and is working, mark COMPLETED immediately
@@ -659,39 +680,48 @@ class TranscodeQueueManager {
           continue;
         }
 
-        // 2. Locate raw source video file specifically for this episode
+        // 2. Locate raw source video file specifically for this episode across upload roots
         let rawVideoPath = null;
-        if (fs.existsSync(uploadsDir)) {
-          const files = fs.readdirSync(uploadsDir);
-          const matchFile = files.find(f =>
-            f.startsWith('raw-') && (
-              f.includes(`ep_${ep.id}-`) ||
-              f.includes(`ep_${ep.id}_`) ||
-              f.includes(`_${ep.id}_`) ||
-              f.includes(`_${ep.id}.`) ||
-              f.includes(`ep${ep.id}`)
-            )
-          );
-          if (matchFile) {
-            rawVideoPath = path.join(uploadsDir, matchFile);
+        for (const uploadsDir of uploadRoots) {
+          if (fs.existsSync(uploadsDir)) {
+            const files = fs.readdirSync(uploadsDir);
+            const matchFile = files.find(f =>
+              f.startsWith('raw-') && (
+                f.includes(`ep_${ep.id}-`) ||
+                f.includes(`ep_${ep.id}_`) ||
+                f.includes(`_${ep.id}_`) ||
+                f.includes(`_${ep.id}.`) ||
+                f.includes(`ep${ep.id}`)
+              )
+            );
+            if (matchFile) {
+              rawVideoPath = path.join(uploadsDir, matchFile);
+              break;
+            }
           }
-        }
 
-        if (!rawVideoPath || !fs.existsSync(rawVideoPath)) {
-          const legacyPath = path.join(rawDir, `raw_show_${ep.showId}_ep_${ep.id}.mp4`);
+          const legacyPath = path.join(uploadsDir, 'temp_raw', `raw_show_${ep.showId}_ep_${ep.id}.mp4`);
           if (fs.existsSync(legacyPath)) {
             rawVideoPath = legacyPath;
+            break;
           }
         }
 
         if (rawVideoPath && fs.existsSync(rawVideoPath)) {
           const s3FolderKey = `videos/show_${ep.showId}/ep_${ep.id}`;
+          let prevStorageType = process.env.STORAGE_TYPE || 'local';
+          try {
+            const sd = ep.stageDetails ? JSON.parse(ep.stageDetails) : null;
+            if (sd && sd.storageType) prevStorageType = sd.storageType;
+          } catch (e) { }
           console.log(`[QueueManager] Found source video for Episode ${ep.id}. Re-queueing for transcoding: ${rawVideoPath}`);
           this.enqueueJob({
             episodeId: ep.id,
             showId: ep.showId,
             rawVideoPath: rawVideoPath,
-            s3FolderKey: s3FolderKey
+            s3FolderKey: s3FolderKey,
+            storageType: prevStorageType,
+            localStoragePath: process.env.LOCAL_STORAGE_PATH || ''
           });
         } else {
           console.log(`[QueueManager] No raw video file found on disk for Episode ${ep.id}. Marking FAILED so it does not stay stuck in PENDING.`);
@@ -719,6 +749,10 @@ class TranscodeQueueManager {
    */
   startRedisWatcher() {
     if (this.redisWatcherInterval) return;
+    if (String(process.env.USE_EXTERNAL_WORKER || '').toLowerCase() === 'true') {
+      console.log('[QueueManager] USE_EXTERNAL_WORKER=true; leaving Redis queue for external worker.');
+      return;
+    }
 
     this.redisWatcherInterval = setInterval(async () => {
       if (redis.status !== 'ready') return;
@@ -730,6 +764,10 @@ class TranscodeQueueManager {
           if (taskData) {
             const task = JSON.parse(taskData);
             if (task && task.episodeId) {
+              const ep = await prisma.episode.findUnique({ where: { id: parseInt(task.episodeId, 10) } });
+              if (ep && ep.transcodeStatus === 'COMPLETED') {
+                return;
+              }
               this.enqueueJob({
                 episodeId: task.episodeId,
                 showId: task.showId,

@@ -26,6 +26,28 @@ if (!process.env.DATABASE_URL) {
   process.env.DATABASE_URL = `mysql://${dbUser}:${dbPass}@${dbHost}:${dbPort}/${dbName}`;
 }
 
+const {
+  getUploadsDir,
+  getDefaultUploadsDir,
+  getAllUploadRoots,
+  normalizePlatformPath,
+} = require('./s3');
+
+// Load persistent storage settings from settings.json BEFORE loading routes & queue manager
+try {
+  const defaultUploads = getDefaultUploadsDir();
+  const tempSettingsFile = path.join(defaultUploads, 'settings.json');
+  if (fs.existsSync(tempSettingsFile)) {
+    const s = JSON.parse(fs.readFileSync(tempSettingsFile, 'utf8'));
+    if (s.storageType) {
+      process.env.STORAGE_TYPE = String(s.storageType).toLowerCase().trim();
+    }
+    if (s.localStoragePath !== undefined && String(s.localStoragePath).trim() !== '') {
+      process.env.LOCAL_STORAGE_PATH = normalizePlatformPath(s.localStoragePath);
+    }
+  }
+} catch (e) { }
+
 const authRouter = require('./routes/auth');
 const showsRouter = require('./routes/shows');
 const userRouter = require('./routes/user');
@@ -131,25 +153,8 @@ app.get('/api/download/app', (req, res) => {
   res.redirect('https://images.unsplash.com/photo-1578662996442-48f60103fc96?w=500');
 });
 
-// Load persistent storage settings from settings.json if present
-try {
-  const defaultUploads = fs.existsSync('/app/uploads') ? '/app/uploads' : path.join(__dirname, '../uploads');
-  const tempSettingsFile = path.join(defaultUploads, 'settings.json');
-  if (fs.existsSync(tempSettingsFile)) {
-    const s = JSON.parse(fs.readFileSync(tempSettingsFile, 'utf8'));
-    if (s.storageType && !process.env.STORAGE_TYPE) {
-      process.env.STORAGE_TYPE = s.storageType;
-    }
-    if (s.localStoragePath && !process.env.LOCAL_STORAGE_PATH) {
-      process.env.LOCAL_STORAGE_PATH = s.localStoragePath;
-    }
-  }
-} catch (e) { }
-
-// Resolve directories dynamically (supports custom laptop storage path, Docker, and native)
-const { getUploadsDir } = require('./s3');
-const uploadsPath = getUploadsDir();
-const settingsPath = path.join(uploadsPath, 'settings.json');
+// Resolve settings file path inside persistent default uploads directory
+const settingsPath = path.join(getDefaultUploadsDir(), 'settings.json');
 
 // Settings Endpoint (Public only receives safe display properties; Admins receive full config)
 app.get('/api/settings', (req, res) => {
@@ -180,7 +185,7 @@ app.get('/api/settings', (req, res) => {
 
     if (isAdmin) {
       payload.storageType = settings.storageType || process.env.STORAGE_TYPE || 'local';
-      payload.localStoragePath = settings.localStoragePath || process.env.LOCAL_STORAGE_PATH || uploadsPath;
+      payload.localStoragePath = settings.localStoragePath || process.env.LOCAL_STORAGE_PATH || getUploadsDir();
       payload.s3Bucket = process.env.AWS_S3_BUCKET || 'serverbuket-12';
       payload.s3Region = process.env.AWS_REGION || 'ap-south-1';
     }
@@ -210,11 +215,18 @@ app.post('/api/settings', authenticate, requireAdmin, (req, res) => {
       process.env.STORAGE_TYPE = cleanType;
     }
     if (localStoragePath !== undefined) {
-      const cleanPath = (localStoragePath || '').trim();
+      const cleanPath = normalizePlatformPath(localStoragePath || '');
       settings.localStoragePath = cleanPath;
       process.env.LOCAL_STORAGE_PATH = cleanPath;
       if (cleanPath && !fs.existsSync(cleanPath)) {
         try { fs.mkdirSync(cleanPath, { recursive: true }); } catch (e) { }
+      }
+      if (cleanPath) {
+        if (!Array.isArray(settings.extraStoragePaths)) settings.extraStoragePaths = [];
+        const resolved = path.resolve(cleanPath);
+        if (!settings.extraStoragePaths.includes(resolved)) {
+          settings.extraStoragePaths.push(resolved);
+        }
       }
     }
     fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2));
@@ -229,16 +241,17 @@ const videoPlayerPath = path.join(frontendPath, 'video-player');
 
 // Ensure uploads directory exists safely without crashing
 try {
-  if (!fs.existsSync(uploadsPath)) {
-    fs.mkdirSync(uploadsPath, { recursive: true });
+  const activeUploadsPath = getUploadsDir();
+  if (!fs.existsSync(activeUploadsPath)) {
+    fs.mkdirSync(activeUploadsPath, { recursive: true });
   }
 } catch (e) {
-  console.warn(`[Storage] Could not create uploadsPath (${uploadsPath}):`, e.message);
+  console.warn('[Storage] Could not create uploads directory:', e.message);
 }
 
 // Serve uploads folder for videos, posters, banners, and HLS streams
 // Restrict raw uploaded video files, staging chunk directories, and settings.json from direct public download
-app.use('/uploads', (req, res, next) => {
+app.use(['/uploads', '/api/uploads'], (req, res, next) => {
   const reqPath = (req.path || '').toLowerCase();
   if (
     reqPath.startsWith('/raw-') ||
@@ -253,12 +266,34 @@ app.use('/uploads', (req, res, next) => {
   next();
 });
 
-app.use('/uploads', express.static(uploadsPath));
-app.use('/api/uploads', express.static(uploadsPath));
-app.use('/posters', express.static(path.join(uploadsPath, 'posters')));
-app.use('/api/posters', express.static(path.join(uploadsPath, 'posters')));
-app.use('/banners', express.static(path.join(uploadsPath, 'banners')));
-app.use('/api/banners', express.static(path.join(uploadsPath, 'banners')));
+// Dynamic static resolver across active storage root, custom override roots, and default uploads
+function serveFromUploadRoots(subFolder = '') {
+  return (req, res, next) => {
+    let cleanRel = '';
+    try {
+      cleanRel = decodeURIComponent(req.path || '').replace(/^[/\\]+/, '');
+    } catch (e) {
+      return res.status(400).json({ error: 'Invalid path.' });
+    }
+    if (!cleanRel || cleanRel.includes('..')) return next();
+    const roots = getAllUploadRoots();
+    for (const root of roots) {
+      const baseCheck = path.resolve(subFolder ? path.join(root, subFolder) : root);
+      const candidate = path.resolve(baseCheck, cleanRel);
+      if (candidate.startsWith(baseCheck + path.sep) && fs.existsSync(candidate) && !fs.statSync(candidate).isDirectory()) {
+        return res.sendFile(candidate);
+      }
+    }
+    next();
+  };
+}
+
+app.use('/uploads', serveFromUploadRoots());
+app.use('/api/uploads', serveFromUploadRoots());
+app.use('/posters', serveFromUploadRoots('posters'));
+app.use('/api/posters', serveFromUploadRoots('posters'));
+app.use('/banners', serveFromUploadRoots('banners'));
+app.use('/api/banners', serveFromUploadRoots('banners'));
 app.use('/assets', express.static(path.join(frontendPath, 'assets')));
 
 // Fallback resolver for image files requested at root (e.g. /1791215324723-abc.jpg)
@@ -274,10 +309,11 @@ app.use((req, res, next) => {
   }
 
   const fileName = path.basename(req.path);
+  const currentUploads = getUploadsDir();
   const possiblePaths = [
-    path.join(uploadsPath, 'posters', fileName),
-    path.join(uploadsPath, 'banners', fileName),
-    path.join(uploadsPath, fileName),
+    path.join(currentUploads, 'posters', fileName),
+    path.join(currentUploads, 'banners', fileName),
+    path.join(currentUploads, fileName),
     path.join(__dirname, '../uploads/posters', fileName),
     path.join(__dirname, '../uploads/banners', fileName),
     path.join(__dirname, '../uploads', fileName),
@@ -321,10 +357,17 @@ app.use('/video-player', express.static(videoPlayerPath));
 // Serve Static Frontend Site at root path '/'
 app.use('/', express.static(frontendPath));
 
-// Error handling middleware
+// Error handling middleware (surfaces Multer and upload errors clearly)
 app.use((err, req, res, next) => {
   console.error('Unhandled Server Error:', err);
-  res.status(500).json({ error: 'Internal server error occurred.' });
+  if (err && err.name === 'MulterError') {
+    const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
+    return res.status(status).json({ error: `Upload error (${err.code}): ${err.message}` });
+  }
+  if (err && (err.code === 'ENOSPC' || err.code === 'EACCES' || err.code === 'EROFS')) {
+    return res.status(500).json({ error: `Storage disk error (${err.code}): ${err.message}` });
+  }
+  res.status(err.status || 500).json({ error: err.message || 'Internal server error occurred.' });
 });
 
 // Start listening
@@ -344,47 +387,50 @@ server.headersTimeout = 125000; // 2 minutes
 // Automated 48-hour (2 days) storage cleanup job for raw videos & abandoned upload chunks
 function cleanupOldUploads() {
   try {
-    if (!fs.existsSync(uploadsPath)) return;
-
-    const files = fs.readdirSync(uploadsPath);
+    const roots = getAllUploadRoots();
     const now = Date.now();
     const TWO_DAYS_MS = 2 * 24 * 60 * 60 * 1000; // 48 hours
 
     let deletedFilesCount = 0;
     let freedBytes = 0;
 
-    files.forEach(file => {
-      // Never delete persistent application assets (videos, posters, banners, settings)
-      if (file === 'videos' || file === 'posters' || file === 'banners' || file === 'settings.json') {
-        return;
-      }
+    for (const rootDir of roots) {
+      if (!fs.existsSync(rootDir)) continue;
+      const files = fs.readdirSync(rootDir);
 
-      const filePath = path.join(uploadsPath, file);
-      try {
-        const stats = fs.statSync(filePath);
-        const ageMs = now - stats.mtimeMs;
-
-        if (ageMs > TWO_DAYS_MS) {
-          const isRawVideo = file.startsWith('raw-') || /\.(mkv|mp4|avi|mov|ts|m3u8)$/i.test(file);
-          const isChunkDir = stats.isDirectory() && file.startsWith('chunks_');
-          const isTranscodeDir = stats.isDirectory() && file.startsWith('transcode_');
-
-          if (isRawVideo || isChunkDir || isTranscodeDir) {
-            if (stats.isDirectory()) {
-              fs.rmSync(filePath, { recursive: true, force: true });
-              console.log(`🧹 Deleted old temp directory (>2 days): ${file}`);
-            } else {
-              freedBytes += stats.size;
-              fs.unlinkSync(filePath);
-              console.log(`🧹 Deleted old raw video file (>2 days): ${file}`);
-            }
-            deletedFilesCount++;
-          }
+      files.forEach(file => {
+        // Never delete persistent application assets (videos, posters, banners, settings)
+        if (file === 'videos' || file === 'posters' || file === 'banners' || file === 'settings.json') {
+          return;
         }
-      } catch (err) {
-        console.warn(`Could not check/delete file ${file}:`, err.message);
-      }
-    });
+
+        const filePath = path.join(rootDir, file);
+        try {
+          const stats = fs.statSync(filePath);
+          const ageMs = now - stats.mtimeMs;
+
+          if (ageMs > TWO_DAYS_MS) {
+            const isRawVideo = file.startsWith('raw-') || /\.(mkv|mp4|avi|mov|ts|m3u8)$/i.test(file);
+            const isChunkDir = stats.isDirectory() && file.startsWith('chunks_');
+            const isTranscodeDir = stats.isDirectory() && file.startsWith('transcode_');
+
+            if (isRawVideo || isChunkDir || isTranscodeDir) {
+              if (stats.isDirectory()) {
+                fs.rmSync(filePath, { recursive: true, force: true });
+                console.log(`🧹 Deleted old temp directory (>2 days): ${file}`);
+              } else {
+                freedBytes += stats.size;
+                fs.unlinkSync(filePath);
+                console.log(`🧹 Deleted old raw video file (>2 days): ${file}`);
+              }
+              deletedFilesCount++;
+            }
+          }
+        } catch (err) {
+          console.warn(`Could not check/delete file ${file}:`, err.message);
+        }
+      });
+    }
 
     if (deletedFilesCount > 0) {
       const freedMB = (freedBytes / (1024 * 1024)).toFixed(1);
