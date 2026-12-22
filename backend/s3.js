@@ -201,6 +201,104 @@ async function uploadToS3(key, buffer, mimeType, storageTypeOverride, storagePat
   return `https://${bucket}.s3.${region}.amazonaws.com/${key}`;
 }
 
+/**
+ * Prune stale raw upload files, abandoned chunk/transcode folders, and zero-byte orphan temp files.
+ */
+/**
+ * Check available filesystem space for a directory (walks up to nearest existing parent).
+ */
+function checkDiskSpace(targetDir, requiredBytes = 0) {
+  try {
+    if (typeof fs.statfsSync !== 'function') {
+      return { availableBytes: null, totalBytes: null, availableGB: null, totalGB: null, usedPct: null, sufficient: true };
+    }
+    let checkPath = path.resolve(targetDir || getDefaultUploadsDir());
+    while (!fs.existsSync(checkPath)) {
+      const parent = path.dirname(checkPath);
+      if (parent === checkPath) break;
+      checkPath = parent;
+    }
+    const stat = fs.statfsSync(checkPath);
+    const blockSize = Number(stat.bsize || 4096);
+    const availableBytes = Number(stat.bavail) * blockSize;
+    const totalBytes = Number(stat.blocks) * blockSize;
+    const usedPct = totalBytes > 0 ? Math.round(((totalBytes - availableBytes) / totalBytes) * 100) : 0;
+    return {
+      availableBytes,
+      totalBytes,
+      availableGB: parseFloat((availableBytes / (1024 ** 3)).toFixed(2)),
+      totalGB: parseFloat((totalBytes / (1024 ** 3)).toFixed(2)),
+      usedPct,
+      sufficient: availableBytes >= requiredBytes,
+    };
+  } catch (_) {
+    return { availableBytes: null, totalBytes: null, availableGB: null, totalGB: null, usedPct: null, sufficient: true };
+  }
+}
+
+/**
+ * Prune stale raw upload files, abandoned chunk/transcode folders, and zero-byte orphan temp files.
+ */
+function pruneUploadRoots({
+  maxAgeMs = 2 * 24 * 60 * 60 * 1000,
+  maxAgeMs = 24 * 60 * 60 * 1000,
+  transcodeDirMaxAgeMs = 6 * 60 * 60 * 1000,
+  untaggedRawMaxAgeMs = 6 * 60 * 60 * 1000,
+  emptyFileMaxAgeMs = 5 * 60 * 1000,
+} = {}) {
+  const roots = getAllUploadRoots();
+  if (roots.length === 0) {
+    return { deletedCount: 0, freedBytes: 0, freedMB: 0 };
+  }
+
+  const now = Date.now();
+  let deletedCount = 0;
+  let freedBytes = 0;
+
+  for (const rootDir of roots) {
+    if (!fs.existsSync(rootDir)) continue;
+    let files = [];
+    try {
+      files = fs.readdirSync(rootDir);
+    } catch (_) {
+      continue;
+    }
+
+    for (const file of files) {
+      // Never delete persistent application assets
+      if (file === 'videos' || file === 'posters' || file === 'banners' || file === 'settings.json') {
+        continue;
+      }
+
+      const filePath = path.join(rootDir, file);
+      try {
+        const stats = fs.statSync(filePath);
+        const ageMs = now - stats.mtimeMs;
+        const isRawVideo = file.startsWith('raw-') || /\.(mkv|mp4|avi|mov|ts|m3u8)$/i.test(file);
+        const isChunkDir = stats.isDirectory() && file.startsWith('chunks_');
+        const isTranscodeDir = stats.isDirectory() && file.startsWith('transcode_');
+        const isOrphanEmptyRaw = stats.isFile() && file.startsWith('raw-') && stats.size === 0 && ageMs > emptyFileMaxAgeMs;
+        const isOrphanUntaggedRaw = stats.isFile() && file.startsWith('raw-') && !/ep_\d+/.test(file) && ageMs > untaggedRawMaxAgeMs;
+        const isStaleTranscode = isTranscodeDir && ageMs > transcodeDirMaxAgeMs;
+
+        if ((ageMs > maxAgeMs && (isRawVideo || isChunkDir || isTranscodeDir)) || isOrphanEmptyRaw) {
+        if ((ageMs > maxAgeMs && (isRawVideo || isChunkDir)) || isStaleTranscode || isOrphanEmptyRaw || isOrphanUntaggedRaw) {
+          if (stats.isDirectory()) {
+            fs.rmSync(filePath, { recursive: true, force: true });
+          } else {
+            freedBytes += stats.size;
+            fs.unlinkSync(filePath);
+          }
+          deletedCount++;
+        }
+      } catch (_) { }
+    }
+  }
+
+  const freedMB = parseFloat((freedBytes / (1024 * 1024)).toFixed(1));
+  return { deletedCount, freedBytes, freedMB };
+}
+
 module.exports = {
   s3Client,
   uploadToS3,
@@ -211,4 +309,6 @@ module.exports = {
   normalizePlatformPath,
   moveFileSafe,
   readSettingsFile,
+  checkDiskSpace,
+  pruneUploadRoots,
 };

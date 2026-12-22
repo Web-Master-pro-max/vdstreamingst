@@ -462,6 +462,7 @@ def _run_ffmpeg_rendition(input_file, output_dir, rendition, encoder, total_dura
 
                 now = time.time()
                 if (now - last_report_time) >= 1.0:
+                if (now - last_report_time) >= 2.5:
                     last_report_time = now
                     if total_duration > 0:
                         rendition_pct = min(100.0, max(0.0, (current_out_time_sec / total_duration) * 100))
@@ -816,6 +817,16 @@ def transcode_and_upload(source_path, episode_id, show_id, s3_folder_key, storag
     transcode_success = False
     transcoding_done = False
     try:
+        # Pre-flight disk space guard so transcoding never exhausts disk to 0 bytes and stalls MySQL
+        source_size = os.path.getsize(source_path) if os.path.exists(source_path) else 0
+        free_bytes = shutil.disk_usage(uploads_dir).free
+        required_bytes = max(512 * 1024 * 1024, int(source_size * 1.15))
+        if free_bytes < required_bytes:
+            raise RuntimeError(
+                f"Insufficient disk space for transcoding: {free_bytes / (1024**3):.1f} GB free, "
+                f"need ~{required_bytes / (1024**3):.1f} GB temporary space for HLS output. Clean old uploads or expand disk."
+            )
+
         print(f"🔍 Probing source video duration & streams: {source_path}")
         duration = get_video_duration(source_path)
         source_w, source_h = probe_video_dimensions(source_path)

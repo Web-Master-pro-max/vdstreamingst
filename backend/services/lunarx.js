@@ -3,7 +3,9 @@ const http = require('http');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { execSync, execFileSync } = require('child_process');
+const { execFile } = require('child_process');
+const { promisify } = require('util');
+const execFileAsync = promisify(execFile);
 const { encryptStreamToken } = require('./StreamSecurity');
 
 // Verified extraction keys and dynamic decoder defaults for LunarX vermillion cipher
@@ -20,14 +22,16 @@ const KEYS_CACHE_FILE = path.join(__dirname, '..', 'data', 'lunarx_keys.json');
 
 class LunarXService {
   constructor() {
-    this.apiHost = 'api.lunarx.to';
-    this.fallbackApiHosts = ['api.lunarx.to', 'api.lunarx.cz'];
+    this.apiHost = 'api.lunarx.cz';
+    this.fallbackApiHosts = ['api.lunarx.cz', 'api.lunarx.to'];
     this.siteOrigins = ['https://lunarx.cz', 'https://lunarx.to'];
     this.axis = DEFAULT_AXIS;
     this.pitch = DEFAULT_PITCH;
     this.decoderConfig = { ...DEFAULT_DECODER_CONFIG };
     this.globalKeys = null;
     this._keyRefreshPromise = null;
+    this._lastFailedKeyRefreshAt = 0;
+    this._keyRefreshCooldownMs = 5 * 60 * 1000; // Back off 5 min when upstream key extraction fails
     this.cache = new Map();
     this.malIdCache = new Map();
     this.aniSkipCache = new Map();
@@ -1183,7 +1187,7 @@ with ThreadPoolExecutor(max_workers=8) as ex:
 sys.stdout.write(json.dumps(out))
 `;
       const pyBin = process.platform === 'win32' ? 'python' : 'python3';
-      const rawJson = execFileSync(pyBin, ['-c', pyScript, baseOrigin, JSON.stringify(chunkPaths)], {
+      const { stdout: rawJson } = await execFileAsync(pyBin, ['-c', pyScript, baseOrigin, JSON.stringify(chunkPaths)], {
         encoding: 'utf8',
         maxBuffer: 25 * 1024 * 1024,
         timeout: 15000
@@ -1227,8 +1231,11 @@ sys.stdout.write(json.dumps(out))
       }
 
       if (changed) {
-        console.log('[LunarX] Auto-synced updated cipher decoder config from live Next.js chunks:', JSON.stringify(updatedCfg));
+        const actuallyChanged = JSON.stringify(updatedCfg) !== JSON.stringify(this.decoderConfig);
         this.decoderConfig = updatedCfg;
+        if (actuallyChanged) {
+          console.log('[LunarX] Auto-synced updated cipher decoder config from live Next.js chunks:', JSON.stringify(updatedCfg));
+        }
         return updatedCfg;
       }
     } catch (err) {
@@ -1237,14 +1244,15 @@ sys.stdout.write(json.dumps(out))
     return null;
   }
 
-  // Universal HTML fetcher with cross-platform multi-engine fallback for dynamic key extraction
-  async fetchHtml(targetUrl) {
+  // Universal async HTML fetcher with non-blocking multi-engine fallback for dynamic key extraction
+  async fetchHtml(targetUrl, _depth = 0) {
+    if (_depth > 3) return '';
     const isValidLunarHtml = (body) =>
       body &&
       !body.includes('Just a moment...') &&
       (body.includes('$L') || body.includes('self.__next_f'));
 
-    // Engine 1: Python requests via child_process.execFileSync
+    // Engine 1: Python requests via non-blocking execFileAsync
     try {
       const pyScript = `
 import requests, sys
@@ -1261,7 +1269,7 @@ except Exception:
     pass
 `;
       const pyBin = process.platform === 'win32' ? 'python' : 'python3';
-      const output = execFileSync(pyBin, ['-c', pyScript, targetUrl], {
+      const { stdout: output } = await execFileAsync(pyBin, ['-c', pyScript, targetUrl], {
         encoding: 'utf8',
         maxBuffer: 20 * 1024 * 1024,
         timeout: 9000
@@ -1271,7 +1279,7 @@ except Exception:
       }
     } catch (pyErr) { }
 
-    // Engine 2: Cross-platform curl with --compressed and modern browser headers
+    // Engine 2: Cross-platform curl via non-blocking execFileAsync
     try {
       const curlBin = process.platform === 'win32' ? 'curl.exe' : 'curl';
       const cmd = [
@@ -1281,7 +1289,7 @@ except Exception:
         '-H', 'Accept-Language: en-US,en;q=0.9',
         targetUrl
       ];
-      const output = execFileSync(curlBin, cmd, {
+      const { stdout: output } = await execFileAsync(curlBin, cmd, {
         encoding: 'utf8',
         maxBuffer: 20 * 1024 * 1024,
         timeout: 9000
@@ -1305,7 +1313,7 @@ except Exception:
               ? res.headers.location
               : new URL(res.headers.location, targetUrl).href;
             res.resume();
-            return resolve(this.fetchHtml(redirect));
+            return resolve(this.fetchHtml(redirect, _depth + 1));
           }
           let data = '';
           res.on('data', chunk => data += chunk);
@@ -1330,6 +1338,11 @@ except Exception:
     // 1. Check cached session keys (valid for 15 minutes unless forceRefresh requested)
     if (!forceRefresh && this.globalKeys && (Date.now() - this.globalKeys.timestamp < 15 * 60 * 1000)) {
       return [this.globalKeys.axis, this.globalKeys.pitch];
+    }
+
+    // Back off after failed refresh attempts to avoid hammering upstream pages and freezing responses
+    if (this._lastFailedKeyRefreshAt && (Date.now() - this._lastFailedKeyRefreshAt < this._keyRefreshCooldownMs)) {
+      return [this.axis, this.pitch];
     }
 
     // Deduplicate concurrent key refreshes across simultaneous player requests
@@ -1382,6 +1395,7 @@ except Exception:
                 }
                 if (keys && keys[0] && keys[1]) {
                   console.log(`[LunarX] Extracted live cipher keys via ${origin} slug "${slug}"`);
+                  this._lastFailedKeyRefreshAt = 0;
                   this.globalKeys = { axis: keys[0], pitch: keys[1], timestamp: Date.now() };
                   this.axis = keys[0];
                   this.pitch = keys[1];
@@ -1436,6 +1450,7 @@ except Exception:
                 console.log('[LunarX] Remote keys are older than current live keys, keeping current verified keys');
               } else {
                 console.log('[LunarX] Successfully synced cipher keys from remote repository');
+                this._lastFailedKeyRefreshAt = 0;
                 if (parsed.decoderConfig && parsed.decoderConfig.salt && parsed.decoderConfig.version) {
                   this.decoderConfig = { ...DEFAULT_DECODER_CONFIG, ...parsed.decoderConfig };
                 }
@@ -1451,6 +1466,7 @@ except Exception:
           console.warn('[LunarX] Remote key sync failed:', remoteErr.message);
         }
 
+        this._lastFailedKeyRefreshAt = Date.now();
         return [this.axis, this.pitch];
       } finally {
         this._keyRefreshPromise = null;
@@ -1813,6 +1829,7 @@ except Exception:
 
     let lastError = null;
     let fallbackSubtitles = [];
+    let refreshedKeysThisCall = false;
 
     for (const host of hostsToTry) {
       // Keep liveAxis/livePitch synced in case an earlier provider refreshed keys
@@ -1853,8 +1870,9 @@ except Exception:
           // 2. Cipher decrypt using live keys
           if (!candidateStreamUrl && rawSource && rawSource.url) {
             let dec = this.decryptM3u8(rawSource.url, liveAxis, livePitch);
-            // If decryption failed, try force-refreshing keys and re-decrypt
-            if (!dec) {
+            // If decryption failed, try force-refreshing keys at most once per getStream call
+            if (!dec && !refreshedKeysThisCall) {
+              refreshedKeysThisCall = true;
               console.log(`[LunarX] Decryption failed for host "${host}", refreshing live keys...`);
               const refreshed = await this.getDecryptionKeys(id, true);
               liveAxis = refreshed[0];
@@ -2013,9 +2031,11 @@ except Exception:
       }
     }
 
-    // Safety net 2: If no sources found for this specific ID (common for upcoming seasonal / franchise stubs),
-    // check relations or franchise prequels/search to stream the available franchise entry
-    try {
+    // Safety net 2: At most 1 hop of franchise/prequel fallback so outages don't recurse across entire franchises
+    // Skip franchise fallback when key refresh is in cooldown (returning direct embed fallback quickly)
+    const numericVisitedCount = [...visitedIds].filter(v => typeof v === 'number').length;
+    const keyRefreshCoolingDown = !!(this._lastFailedKeyRefreshAt && (Date.now() - this._lastFailedKeyRefreshAt < this._keyRefreshCooldownMs));
+    if (numericVisitedCount <= 1 && !keyRefreshCoolingDown) try {
       console.log(`[LunarX] No direct sources for Anime #${id}, checking franchise relations/prequels...`);
       const media = await this.getAniListMedia(id);
       if (media && Array.isArray(media.seasons) && media.seasons.length > 0) {
@@ -2055,6 +2075,23 @@ except Exception:
       }
     } catch (fallbackErr) {
       console.warn(`[LunarX] Franchise fallback error for #${id}:`, fallbackErr.message);
+    }
+
+    // Final fallback: return the LunarX web watch page for direct iframe playback (no decryption/proxy needed)
+    if (id > 0 && ep > 0 && numericVisitedCount <= 1) {
+      return {
+        success: true,
+        anilistId: id,
+        episodeNumber: ep,
+        host: 'lunarx-embed',
+        type: type,
+        streamUrl: null,
+        embedUrl: `https://lunarx.cz/anime/${id}/1/${ep}`,
+        isEmbed: true,
+        isM3U8: false,
+        subtitles: fallbackSubtitles,
+        availableHosts: ['zuna', 'yuki', 'nero', 'sora', 'loli', '3rdprovider']
+      };
     }
 
     throw new Error(`Failed to retrieve playable stream for Anime #${id} Episode #${ep}: ${lastError ? lastError.message : 'No active sources'}`);

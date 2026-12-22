@@ -866,6 +866,10 @@ document.addEventListener('DOMContentLoaded', async function () {
             }
             if (sRes && sRes.ok) {
               const sData = await sRes.json();
+              if (sData.isEmbed && sData.embedUrl) {
+                showEmbedPlayer(sData.embedUrl);
+                return;
+              }
               if (sData.streamUrl) {
                 target.url = sData.streamUrl;
                 if (Array.isArray(sData.chapters) && sData.chapters.length > 0 && currentEpisode) {
@@ -1119,6 +1123,12 @@ document.addEventListener('DOMContentLoaded', async function () {
           }
           if (sRes && sRes.ok) {
             const sData = await sRes.json();
+            if (sData.isEmbed && sData.embedUrl) {
+              showEmbedPlayer(sData.embedUrl);
+              if (typeof updateAndTrackEpisodeViews === 'function') updateAndTrackEpisodeViews();
+              if (typeof loadComments === 'function') loadComments();
+              return;
+            }
             if (sData.streamUrl) {
               streamUrl = sData.streamUrl;
               if (sData.isFallbackSub && currentAudioType === 'dub') {
@@ -1225,12 +1235,79 @@ document.addEventListener('DOMContentLoaded', async function () {
       }
     });
 
+    function removeEmbedFrame() {
+      const existing = document.getElementById('lunarx-embed-iframe');
+      if (existing) existing.remove();
+      if (mainVideo) mainVideo.style.display = '';
+      const controls = document.querySelector('.custom-controls');
+      if (controls) controls.style.display = '';
+      const centerOverlay = document.getElementById('center-play-overlay');
+      if (centerOverlay) centerOverlay.style.display = '';
+      const topHud = document.querySelector('.video-top-hud');
+      if (topHud) topHud.style.display = '';
+      const clickOverlay = document.getElementById('playerClickToPlayOverlay');
+      if (clickOverlay) clickOverlay.style.display = '';
+    }
+
+    function showEmbedPlayer(embedUrl) {
+      if (!checkIsLoggedIn()) {
+        showPlayerAuthLock();
+        return;
+      }
+      if (!embedUrl) return;
+      hidePlayerLoader();
+      const fallbackOverlay = document.getElementById('transcode-fallback-overlay');
+      if (fallbackOverlay) fallbackOverlay.remove();
+
+      if (typeof hls !== 'undefined' && hls) {
+        try { hls.destroy(); } catch (e) { }
+        hls = null;
+      }
+      if (mainVideo) {
+        try { mainVideo.pause(); } catch (e) { }
+        mainVideo.removeAttribute('src');
+        try { mainVideo.load(); } catch (e) { }
+        mainVideo.style.display = 'none';
+      }
+      const controls = document.querySelector('.custom-controls');
+      if (controls) controls.style.display = 'none';
+      const centerOverlay = document.getElementById('center-play-overlay');
+      if (centerOverlay) centerOverlay.style.display = 'none';
+      const topHud = document.querySelector('.video-top-hud');
+      if (topHud) topHud.style.display = 'none';
+      const clickOverlay = document.getElementById('playerClickToPlayOverlay');
+      if (clickOverlay) clickOverlay.style.display = 'none';
+
+      const container = document.querySelector('.video-player') || videoPlayer;
+      let iframe = document.getElementById('lunarx-embed-iframe');
+      if (!iframe) {
+        iframe = document.createElement('iframe');
+        iframe.id = 'lunarx-embed-iframe';
+        iframe.style.position = 'absolute';
+        iframe.style.inset = '0';
+        iframe.style.width = '100%';
+        iframe.style.height = '100%';
+        iframe.style.border = '0';
+        iframe.style.zIndex = '34';
+        iframe.style.background = '#000';
+        iframe.setAttribute('allow', 'autoplay; fullscreen; encrypted-media; picture-in-picture');
+        iframe.setAttribute('allowfullscreen', 'true');
+        iframe.setAttribute('referrerpolicy', 'no-referrer-when-downgrade');
+        container.appendChild(iframe);
+      }
+      if (iframe.src !== embedUrl) {
+        iframe.src = embedUrl;
+      }
+      showPlayerToast('Playing via LunarX web player');
+    }
+
     // Initialize HLS
     function initHLS(videoSrc, seekTime = null, autoPlay = true) {
       if (!checkIsLoggedIn()) {
         showPlayerAuthLock();
         return;
       }
+      removeEmbedFrame();
 
       if (!videoSrc) {
         hidePlayerLoader();
@@ -2676,6 +2753,12 @@ document.addEventListener('DOMContentLoaded', async function () {
 
         if (res && res.ok) {
           const data = await res.json();
+          if (data && data.isEmbed && data.embedUrl) {
+            showEmbedPlayer(data.embedUrl);
+            closeAllDropdowns();
+            closeSettingsDropdown();
+            return;
+          }
           if (data && data.streamUrl) {
             // Also sync active server indicator with the chosen audio
             if (targetType === 'dub') {
@@ -6918,9 +7001,12 @@ document.addEventListener('DOMContentLoaded', async function () {
               sRes = await fetch(`${API_BASE}/lunarx/stream/${currentEpisode.anilistId}/${epNumVal}?host=yuki&type=dub`);
             } catch (retryE) { }
           }
+          let initialEmbedUrl = null;
           if (sRes && sRes.ok) {
             const sData = await sRes.json();
-            if (sData.streamUrl) {
+            if (sData.isEmbed && sData.embedUrl) {
+              initialEmbedUrl = sData.embedUrl;
+            } else if (sData.streamUrl) {
               initialVideoUrl = sData.streamUrl;
               if (initialServer) initialServer.url = sData.streamUrl;
               if (Array.isArray(sData.chapters) && sData.chapters.length > 0 && currentEpisode) {
@@ -6958,7 +7044,7 @@ document.addEventListener('DOMContentLoaded', async function () {
             }
           }
           // If dub was requested but failed or returned empty streamUrl, auto fallback to sub
-          if (!initialVideoUrl && currentAudioType === 'dub') {
+          if (!initialVideoUrl && !initialEmbedUrl && currentAudioType === 'dub') {
             console.log('[Player] Dub stream unavailable on initial load, attempting fallback to Japanese Sub...');
             try {
               const fbRes = await fetch(`${API_BASE}/lunarx/stream/${currentEpisode.anilistId}/${epNumVal}?host=zuna&type=sub`);
@@ -7009,7 +7095,7 @@ document.addEventListener('DOMContentLoaded', async function () {
             }
           }
           // If still no streamUrl, try alternative hosts (yuki, 3rdprovider, sora)
-          if (!initialVideoUrl) {
+          if (!initialVideoUrl && !initialEmbedUrl) {
             for (const altHost of ['yuki', '3rdprovider', 'sora']) {
               try {
                 const altRes = await fetch(`${API_BASE}/lunarx/stream/${currentEpisode.anilistId}/${epNumVal}?host=${altHost}&type=sub`);
@@ -7025,6 +7111,13 @@ document.addEventListener('DOMContentLoaded', async function () {
                 }
               } catch (altErr) { }
             }
+          }
+          if (initialEmbedUrl) {
+            showEmbedPlayer(initialEmbedUrl);
+            if (autoNextCheckbox && autoNextCheckbox.checked && autoNextLabel) {
+              autoNextLabel.style.color = '#00a8ff';
+            }
+            return;
           }
           if (!initialVideoUrl) {
             hidePlayerLoader();

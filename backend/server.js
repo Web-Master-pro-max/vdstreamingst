@@ -31,6 +31,8 @@ const {
   getDefaultUploadsDir,
   getAllUploadRoots,
   normalizePlatformPath,
+  checkDiskSpace,
+  pruneUploadRoots,
 } = require('./s3');
 
 // Load persistent storage settings from settings.json BEFORE loading routes & queue manager
@@ -188,6 +190,10 @@ app.get('/api/settings', (req, res) => {
       payload.localStoragePath = settings.localStoragePath || process.env.LOCAL_STORAGE_PATH || getUploadsDir();
       payload.s3Bucket = process.env.AWS_S3_BUCKET || 'serverbuket-12';
       payload.s3Region = process.env.AWS_REGION || 'ap-south-1';
+      const disk = checkDiskSpace(getUploadsDir());
+      payload.diskFreeGB = disk.availableGB;
+      payload.diskTotalGB = disk.totalGB;
+      payload.diskUsedPct = disk.usedPct;
     }
 
     res.json(payload);
@@ -384,57 +390,12 @@ server.requestTimeout = 0; // Unlimited
 server.keepAliveTimeout = 120000; // 2 minutes
 server.headersTimeout = 125000; // 2 minutes
 
-// Automated 48-hour (2 days) storage cleanup job for raw videos & abandoned upload chunks
+// Automated 48-hour (2 days) storage cleanup job for raw videos, abandoned chunks, and orphaned 0-byte temp files
 function cleanupOldUploads() {
   try {
-    const roots = getAllUploadRoots();
-    const now = Date.now();
-    const TWO_DAYS_MS = 2 * 24 * 60 * 60 * 1000; // 48 hours
-
-    let deletedFilesCount = 0;
-    let freedBytes = 0;
-
-    for (const rootDir of roots) {
-      if (!fs.existsSync(rootDir)) continue;
-      const files = fs.readdirSync(rootDir);
-
-      files.forEach(file => {
-        // Never delete persistent application assets (videos, posters, banners, settings)
-        if (file === 'videos' || file === 'posters' || file === 'banners' || file === 'settings.json') {
-          return;
-        }
-
-        const filePath = path.join(rootDir, file);
-        try {
-          const stats = fs.statSync(filePath);
-          const ageMs = now - stats.mtimeMs;
-
-          if (ageMs > TWO_DAYS_MS) {
-            const isRawVideo = file.startsWith('raw-') || /\.(mkv|mp4|avi|mov|ts|m3u8)$/i.test(file);
-            const isChunkDir = stats.isDirectory() && file.startsWith('chunks_');
-            const isTranscodeDir = stats.isDirectory() && file.startsWith('transcode_');
-
-            if (isRawVideo || isChunkDir || isTranscodeDir) {
-              if (stats.isDirectory()) {
-                fs.rmSync(filePath, { recursive: true, force: true });
-                console.log(`🧹 Deleted old temp directory (>2 days): ${file}`);
-              } else {
-                freedBytes += stats.size;
-                fs.unlinkSync(filePath);
-                console.log(`🧹 Deleted old raw video file (>2 days): ${file}`);
-              }
-              deletedFilesCount++;
-            }
-          }
-        } catch (err) {
-          console.warn(`Could not check/delete file ${file}:`, err.message);
-        }
-      });
-    }
-
-    if (deletedFilesCount > 0) {
-      const freedMB = (freedBytes / (1024 * 1024)).toFixed(1);
-      console.log(`✅ Automated cleanup finished: Removed ${deletedFilesCount} old item(s) (>2 days), freed ~${freedMB} MB disk space.`);
+    const { deletedCount, freedMB } = pruneUploadRoots();
+    if (deletedCount > 0) {
+      console.log(`✅ Automated cleanup finished: Removed ${deletedCount} stale/orphan item(s), freed ~${freedMB} MB disk space.`);
     }
   } catch (err) {
     console.error('Error running 2-day upload cleanup job:', err.message);
@@ -442,5 +403,7 @@ function cleanupOldUploads() {
 }
 
 // Run cleanup immediately on server boot, then scheduled every 6 hours
+// Run cleanup immediately on server boot, then scheduled every 2 hours
 cleanupOldUploads();
 setInterval(cleanupOldUploads, 6 * 60 * 60 * 1000);
+setInterval(cleanupOldUploads, 2 * 60 * 60 * 1000);
