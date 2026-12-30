@@ -290,7 +290,7 @@ document.addEventListener('DOMContentLoaded', async function () {
       mainVideo.addEventListener('playing', () => {
         hidePlayerLoader();
         hideClickToPlayOverlay();
-        if (playPauseBtn) playPauseBtn.innerHTML = '<i class="fas fa-pause"></i>';
+        updatePlayPauseUI(true);
       });
       mainVideo.addEventListener('canplay', () => {
         if (!mainVideo.paused) {
@@ -886,12 +886,7 @@ document.addEventListener('DOMContentLoaded', async function () {
                   updateSubtitleOptions();
                   const subsPref = localStorage.getItem('infinx_subtitles_enabled');
                   if (subsPref !== 'false' || currentAudioType === 'sub' || currentSubtitleTrack !== -1) {
-                    const defaultIdx = subtitleTracks.findIndex(t => {
-                      const lang = (t.lang || t.language || '').toLowerCase();
-                      const label = (t.label || t.name || '').toLowerCase();
-                      return !lang.includes('thumb') && !label.includes('thumb') && (t.default || lang.startsWith('en') || label.includes('english'));
-                    });
-                    setSubtitle(defaultIdx >= 0 ? defaultIdx : 0);
+                    setSubtitle(pickPreferredSubtitleIndex(subtitleTracks));
                   }
                 }
                 if (sData.isFallbackSub && currentAudioType === 'dub') {
@@ -1145,12 +1140,7 @@ document.addEventListener('DOMContentLoaded', async function () {
                 updateSubtitleOptions();
                 const subsPref = localStorage.getItem('infinx_subtitles_enabled');
                 if (subsPref !== 'false' || currentAudioType === 'sub' || currentSubtitleTrack !== -1) {
-                  const defaultIdx = subtitleTracks.findIndex(t => {
-                    const lang = (t.lang || t.language || '').toLowerCase();
-                    const label = (t.label || t.name || '').toLowerCase();
-                    return !lang.includes('thumb') && !label.includes('thumb') && (t.default || lang.startsWith('en') || label.includes('english'));
-                  });
-                  setSubtitle(defaultIdx >= 0 ? defaultIdx : 0);
+                  setSubtitle(pickPreferredSubtitleIndex(subtitleTracks));
                 }
               }
             }
@@ -1414,12 +1404,7 @@ document.addEventListener('DOMContentLoaded', async function () {
           if (currentSubtitleTrack >= 0 && subtitleTracks && subtitleTracks[currentSubtitleTrack]) {
             setSubtitle(currentSubtitleTrack);
           } else if (subsPref !== 'false' && subtitleTracks && subtitleTracks.length > 0) {
-            const defaultIdx = subtitleTracks.findIndex(t => {
-              const lang = (t.lang || t.language || '').toLowerCase();
-              const label = (t.label || t.name || '').toLowerCase();
-              return !lang.includes('thumb') && !label.includes('thumb') && (t.default || lang.startsWith('en') || label.includes('english'));
-            });
-            setSubtitle(defaultIdx >= 0 ? defaultIdx : 0);
+            setSubtitle(pickPreferredSubtitleIndex(subtitleTracks));
           }
 
           // Restore position when switching servers or resume saved progress (supports ?t=seconds)
@@ -2709,12 +2694,7 @@ document.addEventListener('DOMContentLoaded', async function () {
               const subsPref = localStorage.getItem('infinx_subtitles_enabled');
               const shouldEnableSubs = subsPref !== 'false' || targetType === 'sub';
               if (shouldEnableSubs) {
-                const defaultIdx = subtitleTracks.findIndex(t => {
-                  const lang = (t.lang || t.language || '').toLowerCase();
-                  const label = (t.label || t.name || '').toLowerCase();
-                  return !lang.includes('thumb') && !label.includes('thumb') && (t.default || lang.startsWith('en') || label.includes('english'));
-                });
-                setSubtitle(defaultIdx >= 0 ? defaultIdx : 0);
+                setSubtitle(pickPreferredSubtitleIndex(subtitleTracks));
               } else {
                 setSubtitle(-1);
               }
@@ -4314,6 +4294,29 @@ document.addEventListener('DOMContentLoaded', async function () {
       }
     }
 
+    function pickPreferredSubtitleIndex(tracks) {
+      if (!Array.isArray(tracks) || tracks.length === 0) return -1;
+      const isValidTrack = (t) => {
+        const lang = (t.lang || t.language || '').toLowerCase();
+        const label = (t.label || t.name || '').toLowerCase();
+        return !lang.includes('thumb') && !label.includes('thumb');
+      };
+      const isFullDialogue = (t) => {
+        const label = (t.label || t.name || '').toLowerCase();
+        return !label.includes('episode name') && !label.includes('signs');
+      };
+      let idx = tracks.findIndex(t => isValidTrack(t) && t.default && isFullDialogue(t));
+      if (idx >= 0) return idx;
+      idx = tracks.findIndex(t => {
+        const lang = (t.lang || t.language || '').toLowerCase();
+        const label = (t.label || t.name || '').toLowerCase();
+        return isValidTrack(t) && isFullDialogue(t) && (lang.startsWith('en') || label.includes('english'));
+      });
+      if (idx >= 0) return idx;
+      idx = tracks.findIndex(t => isValidTrack(t) && (t.default || (t.lang || t.language || '').toLowerCase().startsWith('en') || (t.label || t.name || '').toLowerCase().includes('english')));
+      return idx >= 0 ? idx : 0;
+    }
+
     // Play/Pause functionality
     function togglePlayPause() {
       if (!checkIsLoggedIn()) {
@@ -4322,8 +4325,16 @@ document.addEventListener('DOMContentLoaded', async function () {
       }
       if (mainVideo.paused) {
         applyUserVolumePreference();
-        mainVideo.play();
+        const playPromise = mainVideo.play();
         updatePlayPauseUI(true);
+        if (playPromise && typeof playPromise.catch === 'function') {
+          playPromise.catch(err => {
+            if (!err || err.name !== 'AbortError') {
+              console.warn('[Player] Play attempt failed:', err);
+              updatePlayPauseUI(false);
+            }
+          });
+        }
       } else {
         mainVideo.pause();
         updatePlayPauseUI(false);
@@ -4593,6 +4604,7 @@ document.addEventListener('DOMContentLoaded', async function () {
 
     mainVideo.addEventListener('pause', function () {
       lastActivePlaybackTick = null;
+      hidePlayerLoader();
       updatePlayPauseUI(false);
       clearTimeout(hideControlsTimeout);
       showControls(0);
@@ -5235,12 +5247,7 @@ document.addEventListener('DOMContentLoaded', async function () {
           return;
         }
         if (currentSubtitleTrack === -1) {
-          const defaultIdx = subtitleTracks.findIndex(t => {
-            const lang = (t.lang || t.language || '').toLowerCase();
-            const label = (t.label || t.name || '').toLowerCase();
-            return !lang.includes('thumb') && !label.includes('thumb') && (t.default || lang.startsWith('en') || label.includes('english'));
-          });
-          setSubtitle(defaultIdx >= 0 ? defaultIdx : 0);
+          setSubtitle(pickPreferredSubtitleIndex(subtitleTracks));
         } else {
           setSubtitle(-1);
         }
@@ -6944,12 +6951,7 @@ document.addEventListener('DOMContentLoaded', async function () {
                 const shouldAutoEnable = subsPref !== 'false' || currentAudioType === 'sub';
 
                 if (shouldAutoEnable) {
-                  const defaultIdx = subtitleTracks.findIndex(t => {
-                    const lang = (t.lang || t.language || '').toLowerCase();
-                    const label = (t.label || t.name || '').toLowerCase();
-                    return !lang.includes('thumb') && !label.includes('thumb') && (t.default || lang.startsWith('en') || label.includes('english'));
-                  });
-                  setSubtitle(defaultIdx >= 0 ? defaultIdx : 0);
+                  setSubtitle(pickPreferredSubtitleIndex(subtitleTracks));
                 }
               }
               if (sData.isFallbackSub && currentAudioType === 'dub') {
@@ -6994,12 +6996,7 @@ document.addEventListener('DOMContentLoaded', async function () {
                       return !l.includes('thumb');
                     });
                     updateSubtitleOptions();
-                    const defaultIdx = subtitleTracks.findIndex(t => {
-                      const lang = (t.lang || t.language || '').toLowerCase();
-                      const label = (t.label || t.name || '').toLowerCase();
-                      return t.default || lang.startsWith('en') || label.includes('english');
-                    });
-                    setSubtitle(defaultIdx >= 0 ? defaultIdx : 0);
+                    setSubtitle(pickPreferredSubtitleIndex(subtitleTracks));
                   }
                   showPlayerToast('English Dub not available. Playing Japanese Sub.');
                 }

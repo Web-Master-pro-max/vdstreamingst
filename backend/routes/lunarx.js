@@ -248,6 +248,9 @@ function getUpstreamHeaders(targetUrl, reqReferer, reqOrigin) {
   // 1. Flixcloud / Vault CDNs / _v8 / _v7 / token=eyJ
   if (
     targetUrl.includes('flixcloud') ||
+    targetUrl.includes('fernbucket') ||
+    targetUrl.includes('miragecdn') ||
+    targetUrl.includes('negativestatuscdn') ||
     targetUrl.includes('vividcdn') ||
     targetUrl.includes('fallencdn') ||
     targetUrl.includes('matrixcdn') ||
@@ -256,6 +259,7 @@ function getUpstreamHeaders(targetUrl, reqReferer, reqOrigin) {
     targetUrl.includes('quarrycdn') ||
     targetUrl.includes('surgecdn') ||
     targetUrl.includes('prismcdn') ||
+    targetUrl.includes('vault-') ||
     targetUrl.includes('/_v8/') ||
     targetUrl.includes('/_v7/') ||
     targetUrl.includes('token=eyJ')
@@ -276,10 +280,12 @@ function getUpstreamHeaders(targetUrl, reqReferer, reqOrigin) {
     targetUrl.includes('horizon') ||
     targetUrl.includes('broforgotsave') ||
     targetUrl.includes('playercdn') ||
-    /\/anime\/[a-f0-9]{32}\//i.test(targetUrl) ||
-    /seg-\d+/i.test(targetUrl) ||
-    /-v\d+-a\d+/i.test(targetUrl) ||
-    /index-f\d+/i.test(targetUrl)
+    (!referer && (
+      /\/anime\/[a-f0-9]{32}\//i.test(targetUrl) ||
+      /seg-\d+/i.test(targetUrl) ||
+      /-v\d+-a\d+/i.test(targetUrl) ||
+      /index-f\d+/i.test(targetUrl)
+    ))
   ) {
     referer = 'https://megaplay.buzz/';
     origin = 'https://megaplay.buzz';
@@ -543,13 +549,14 @@ router.get(['/hls/live.m3u8', '/proxy/m3u8', '/proxy/playlist.m3u8'], async (req
             }
             audioMediaLines.push(trimmed);
           } else {
-            // Rewrite URI="..." in non-variant header lines (e.g. SUBTITLES)
+            // Rewrite URI="..." in non-variant header lines (e.g. SUBTITLES, I-FRAME-STREAM-INF)
             if (trimmed.includes('URI="')) {
+              const isPlaylistTag = trimmed.startsWith('#EXT-X-I-FRAME-STREAM-INF') || trimmed.startsWith('#EXT-X-MEDIA');
               trimmed = trimmed.replace(/URI="([^"]+)"/g, (m, uri) => {
                 const fullUri = resolvePlaylistUrl(uri, finalUrl, baseUrl);
                 const up = getUpstreamHeaders(fullUri, upstream.referer, upstream.origin);
                 const token = encryptStreamToken({ u: fullUri, r: up.referer, o: up.origin, d: isDub ? 1 : 0 });
-                if (fullUri.includes('.m3u8') || fullUri.includes('manifest') || fullUri.includes('playlist')) {
+                if (isPlaylistTag || fullUri.includes('.m3u8') || fullUri.includes('manifest') || fullUri.includes('playlist')) {
                   return `URI="${proxyBase}/api/stream/hls/live.m3u8?t=${token}"`;
                 }
                 return `URI="${proxyBase}/api/stream/hls/segment.ts?t=${token}"`;
@@ -711,13 +718,10 @@ router.get(['/hls/live.m3u8', '/proxy/m3u8', '/proxy/playlist.m3u8'], async (req
         if (trimmed.startsWith('#')) {
           if (trimmed.includes('URI="')) {
             return trimmed.replace(/URI="([^"]+)"/g, (m, uri) => {
-              let fullUri = resolvePlaylistUrl(uri, finalUrl, baseUrl);
+              const fullUri = resolvePlaylistUrl(uri, finalUrl, baseUrl);
               const isKeyUri = fullUri.includes('key.bin') || fullUri.endsWith('.bin') || fullUri.includes('/key');
-              // Route key.bin to the media CDN edge vault to avoid Cloudflare datacenter bot challenges
-              if (cdnVaultHost && isKeyUri && fullUri.includes('flixcloud.cc')) {
-                fullUri = fullUri.replace(/[a-zA-Z0-9-]+\.flixcloud\.cc/, cdnVaultHost);
-              }
               const up = getUpstreamHeaders(fullUri, upstream.referer, upstream.origin);
+              // Preserve original key.bin URL (e.g. fetch8.flixcloud.cc) and pass cdnVaultHost as fallback in `v`
               const tokenPayload = { u: fullUri, r: up.referer, o: up.origin, d: isDub ? 1 : 0 };
               if (isKeyUri && cdnVaultHost) tokenPayload.v = cdnVaultHost;
               const token = encryptStreamToken(tokenPayload);
@@ -856,11 +860,10 @@ router.get(['/hls/segment.ts', '/proxy/segment'], async (req, res) => {
     }
 
     let fetchResult = await fetchWithRedirects(targetUrl, headers);
-    if (fetchResult.res.statusCode === 403) {
-      fetchResult.res.resume();
+    if (fetchResult.res.statusCode === 403 || fetchResult.res.statusCode === 404) {
       const altReferer = (referer === 'https://lunarx.to/' || referer === 'https://lunarx.to') ? 'https://megaplay.buzz/' : 'https://lunarx.to/';
       const altOrigin = (origin === 'https://lunarx.to' || origin === 'https://lunarx.to/') ? 'https://megaplay.buzz' : 'https://lunarx.to';
-      console.warn(`[Proxy Segment] Upstream 403 for segment, retrying with alternate referer ${altReferer}...`);
+      console.warn(`[Proxy Segment] Upstream ${fetchResult.res.statusCode} for segment, retrying with alternate referer ${altReferer}...`);
       const retryHeaders = {
         ...headers,
         'Referer': altReferer,
@@ -869,7 +872,10 @@ router.get(['/hls/segment.ts', '/proxy/segment'], async (req, res) => {
       try {
         const retryResult = await fetchWithRedirects(targetUrl, retryHeaders);
         if (retryResult.res.statusCode === 200 || retryResult.res.statusCode === 206) {
+          fetchResult.res.resume();
           fetchResult = retryResult;
+        } else {
+          retryResult.res.resume();
         }
       } catch (retryErr) { }
     }

@@ -1,9 +1,13 @@
 const https = require('https');
 const http = require('http');
+const zlib = require('zlib');
+const vm = require('vm');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { execSync, execFileSync } = require('child_process');
+const { execFile } = require('child_process');
+const { promisify } = require('util');
+const execFileAsync = promisify(execFile);
 const { encryptStreamToken } = require('./StreamSecurity');
 
 // Verified extraction keys and dynamic decoder defaults for LunarX vermillion cipher
@@ -20,14 +24,16 @@ const KEYS_CACHE_FILE = path.join(__dirname, '..', 'data', 'lunarx_keys.json');
 
 class LunarXService {
   constructor() {
-    this.apiHost = 'api.lunarx.to';
-    this.fallbackApiHosts = ['api.lunarx.to', 'api.lunarx.cz'];
+    this.apiHost = 'api.lunarx.cz';
+    this.fallbackApiHosts = ['api.lunarx.cz', 'api.lunarx.to'];
     this.siteOrigins = ['https://lunarx.cz', 'https://lunarx.to'];
     this.axis = DEFAULT_AXIS;
     this.pitch = DEFAULT_PITCH;
     this.decoderConfig = { ...DEFAULT_DECODER_CONFIG };
     this.globalKeys = null;
     this._keyRefreshPromise = null;
+    this._lastFailedKeyRefreshAt = 0;
+    this._keyRefreshCooldownMs = 5 * 60 * 1000; // Back off 5 min when upstream key extraction fails
     this.cache = new Map();
     this.malIdCache = new Map();
     this.aniSkipCache = new Map();
@@ -168,45 +174,48 @@ class LunarXService {
       : [this.apiHost];
 
     let lastErr = null;
+    const requestJson = (targetUrl, redirectsLeft = 2) => new Promise((resolve, reject) => {
+      const client = targetUrl.startsWith('http://') ? http : https;
+      const req = client.get(targetUrl, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          'Accept': 'application/json, text/plain, */*',
+          'Referer': 'https://lunarx.cz/',
+          'Origin': 'https://lunarx.cz'
+        }
+      }, (res) => {
+        if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirectsLeft > 0) {
+          const nextUrl = res.headers.location.startsWith('http')
+            ? res.headers.location
+            : new URL(res.headers.location, targetUrl).href;
+          res.resume();
+          return resolve(requestJson(nextUrl, redirectsLeft - 1));
+        }
+        let body = '';
+        res.on('data', chunk => body += chunk);
+        res.on('end', () => {
+          if (res.statusCode >= 200 && res.statusCode < 300) {
+            try {
+              resolve(JSON.parse(body));
+            } catch (e) {
+              reject(new Error(`Failed to parse JSON from ${targetUrl}: ${e.message}`));
+            }
+          } else {
+            reject(new Error(`LunarX API request to ${targetUrl} failed with status ${res.statusCode}`));
+          }
+        });
+      });
+
+      req.on('error', (err) => reject(err));
+      req.setTimeout(12000, () => {
+        req.destroy();
+        reject(new Error(`LunarX API request to ${targetUrl} timed out`));
+      });
+    });
+
     for (const host of hosts) {
       try {
-        const parsed = await new Promise((resolve, reject) => {
-          const options = {
-            hostname: host,
-            path: path,
-            method: 'GET',
-            headers: {
-              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-              'Accept': 'application/json, text/plain, */*',
-              'Referer': 'https://lunarx.cz/',
-              'Origin': 'https://lunarx.cz'
-            }
-          };
-
-          const req = https.request(options, (res) => {
-            let body = '';
-            res.on('data', chunk => body += chunk);
-            res.on('end', () => {
-              if (res.statusCode >= 200 && res.statusCode < 300) {
-                try {
-                  resolve(JSON.parse(body));
-                } catch (e) {
-                  reject(new Error(`Failed to parse JSON from ${host}${path}: ${e.message}`));
-                }
-              } else {
-                reject(new Error(`LunarX API request to ${host}${path} failed with status ${res.statusCode}`));
-              }
-            });
-          });
-
-          req.on('error', (err) => reject(err));
-          req.setTimeout(12000, () => {
-            req.destroy();
-            reject(new Error(`LunarX API request to ${host}${path} timed out`));
-          });
-          req.end();
-        });
-
+        const parsed = await requestJson(`https://${host}${path}`);
         this.cache.set(cacheKey, { data: parsed, timestamp: Date.now() });
         return parsed;
       } catch (err) {
@@ -1095,101 +1104,271 @@ class LunarXService {
       .trim();
   }
 
+  // Fetch text (HTML/JS) over HTTP(S) with gzip/deflate decompression and redirect handling
+  fetchTextUrl(targetUrl, timeoutMs = 8000, redirectsLeft = 3) {
+    return new Promise((resolve, reject) => {
+      try {
+        const client = targetUrl.startsWith('http://') ? http : https;
+        const req = client.get(targetUrl, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Encoding': 'gzip, deflate',
+            'Accept-Language': 'en-US,en;q=0.9'
+          }
+        }, (res) => {
+          if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirectsLeft > 0) {
+            const nextUrl = res.headers.location.startsWith('http')
+              ? res.headers.location
+              : new URL(res.headers.location, targetUrl).href;
+            res.resume();
+            return resolve(this.fetchTextUrl(nextUrl, timeoutMs, redirectsLeft - 1));
+          }
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            res.resume();
+            return reject(new Error(`HTTP ${res.statusCode} for ${targetUrl}`));
+          }
+          const chunks = [];
+          res.on('data', c => chunks.push(c));
+          res.on('end', () => {
+            const buf = Buffer.concat(chunks);
+            const enc = String(res.headers['content-encoding'] || '').toLowerCase();
+            try {
+              if (enc.includes('gzip')) return resolve(zlib.gunzipSync(buf).toString('utf8'));
+              if (enc.includes('deflate')) return resolve(zlib.inflateSync(buf).toString('utf8'));
+              resolve(buf.toString('utf8'));
+            } catch (decErr) {
+              resolve(buf.toString('utf8'));
+            }
+          });
+        });
+        req.on('error', reject);
+        req.setTimeout(timeoutMs, () => {
+          req.destroy();
+          reject(new Error(`Request timeout for ${targetUrl}`));
+        });
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  // Extract candidate RSC component payload objects from Next.js HTML
+  extractRscPayloadsFromHtml(html) {
+    if (!html) return [];
+    const unescaped = html.replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+    const seen = new Set();
+    const results = [];
+    const addCandidate = (rawJson) => {
+      if (!rawJson || seen.has(rawJson)) return;
+      seen.add(rawJson);
+      try {
+        const obj = JSON.parse(rawJson);
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+          results.push(obj);
+        }
+      } catch (e) { }
+    };
+
+    const rscRegex = /\["\$","\$L[a-zA-Z0-9]+","[^"]*",(\{.*?\})\]/g;
+    let match;
+    while ((match = rscRegex.exec(unescaped)) !== null) addCandidate(match[1]);
+
+    const rscNullRegex = /\["\$","\$L[a-zA-Z0-9]+",null,(\{.*?\})\]/g;
+    while ((match = rscNullRegex.exec(unescaped)) !== null) addCandidate(match[1]);
+
+    const jsonRegex = /\{("[a-zA-Z0-9_-]+":\s*(?:"[^"]*"|\d+|true|false|null)(?:,\s*"[a-zA-Z0-9_-]+":\s*(?:"[^"]*"|\d+|true|false|null))*)\}/g;
+    while ((match = jsonRegex.exec(unescaped)) !== null) addCandidate(match[0]);
+
+    const anyObjRegex = /\{([^{}]{100,5000})\}/g;
+    while ((match = anyObjRegex.exec(unescaped)) !== null) addCandidate(match[0]);
+
+    return results;
+  }
+
   // Extract keys dynamically from watch page HTML using multiple resilient strategies
   extractKeysFromHtml(html) {
+    const payloads = this.extractRscPayloadsFromHtml(html);
+    for (const payload of payloads) {
+      const k = this.decodeKeys(payload);
+      if (k && k[0] && k[1]) return k;
+    }
+    return null;
+  }
+
+  // Fetch and filter Next.js static chunks relevant to key-decoding or stream blending
+  async fetchMatchingChunksFromHtml(html, baseOrigin = 'https://lunarx.cz', stopOnDecoderAndBlend = true) {
+    if (!html) return [];
+    const chunkPaths = [...new Set(html.match(/\/_next\/static\/chunks\/[a-zA-Z0-9._-]+\.js/g) || [])];
+    if (!chunkPaths.length) return [];
+
+    const origin = baseOrigin.replace(/\/$/, '');
+    const matchedChunks = [];
+    const batchSize = 10;
+    for (let i = 0; i < Math.min(chunkPaths.length, 60); i += batchSize) {
+      const batch = chunkPaths.slice(i, i + batchSize);
+      const fetched = await Promise.all(batch.map(async (p) => {
+        try {
+          const code = await this.fetchTextUrl(`${origin}${p}`, 4000);
+          if (code && ((code.includes('reverse().join') && code.includes('atob(')) || (code.includes('charCodeAt') && code.includes('\\x01')) || code.includes('\x01') || (code.includes('&255') && code.includes('SHA256')))) {
+            return { path: p, code };
+          }
+        } catch (e) { }
+        return null;
+      }));
+      for (const item of fetched) {
+        if (item) matchedChunks.push(item);
+      }
+      if (stopOnDecoderAndBlend) {
+        const hasDecoder = matchedChunks.some(c => c.code.includes('reverse().join') && c.code.includes('atob('));
+        const hasBlend = matchedChunks.some(c => c.code.includes('\\x01') || c.code.includes('\x01'));
+        if (hasDecoder && hasBlend) break;
+      }
+    }
+    return matchedChunks;
+  }
+
+  // Execute LunarX's obfuscated key-decoder chunk inside an isolated Node VM sandbox
+  // when Next.js deploys obfuscate salt/version/magic constants dynamically.
+  async extractKeysViaChunkVm(html, baseOrigin = 'https://lunarx.cz', preloadedChunks = null) {
     if (!html) return null;
-    const unescaped = html.replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+    try {
+      const rscObjs = this.extractRscPayloadsFromHtml(html).filter(obj => Object.keys(obj).length >= 4);
+      if (!rscObjs.length) return null;
 
-    // Strategy 1: Match Next.js RSC component arrays with object payload: ["$","$Lxx","id",{...}]
-    const rscRegex = /\["\$","\$L[a-zA-Z0-9]+","\d+",(\{.*?\})\]/g;
-    let match;
-    while ((match = rscRegex.exec(unescaped)) !== null) {
-      try {
-        const payload = JSON.parse(match[1]);
-        const k = this.decodeKeys(payload);
-        if (k && k[0] && k[1]) return k;
-      } catch (e) { }
+      const origin = baseOrigin.replace(/\/$/, '');
+      const matchedChunks = Array.isArray(preloadedChunks)
+        ? preloadedChunks
+        : await this.fetchMatchingChunksFromHtml(html, origin);
+      if (!matchedChunks.length) return null;
+
+      // Sync blend parameters if blend chunk is present
+      for (const ch of matchedChunks) {
+        const blendMatch = (ch.code || '').match(/\[[a-zA-Z_$][\w$]*%32\]\^(\d+)\*[a-zA-Z_$][\w$]*\+(\d+)&255/);
+        if (blendMatch) {
+          const mul = parseInt(blendMatch[1], 10);
+          const add = parseInt(blendMatch[2], 10);
+          if (!isNaN(mul) && !isNaN(add)) {
+            this.decoderConfig = { ...this.decoderConfig, blendMul: mul, blendAdd: add };
+          }
+        }
+      }
+
+      const decoderChunks = matchedChunks.filter(ch => ch.code.includes('reverse().join') && ch.code.includes('atob('));
+      for (const ch of decoderChunks) {
+        try {
+          const sandbox = {
+            Math, Object, Array, String, Number, Boolean, RegExp, JSON, Error, TypeError,
+            Uint32Array, Uint8Array, Int32Array, Map, Set, Promise, Date,
+            parseInt, parseFloat, isNaN, isFinite, decodeURIComponent, encodeURIComponent,
+            atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+            btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+            setTimeout: () => 0,
+            clearTimeout: () => {},
+            setInterval: () => 0,
+            clearInterval: () => {},
+            document: { currentScript: null, createElement: () => ({}), getElementById: () => null },
+            navigator: { userAgent: 'Mozilla/5.0' },
+            location: { href: `${origin}/anime/one-piece/1/1`, origin, hostname: new URL(origin).hostname, protocol: 'https:' },
+            localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+            sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+            globalThis: { TURBOPACK: [] },
+            console: { log: () => {}, warn: () => {}, error: () => {} }
+          };
+          sandbox.window = sandbox;
+          sandbox.self = sandbox;
+          sandbox.globalThis.window = sandbox;
+          sandbox.globalThis.self = sandbox;
+
+          vm.createContext(sandbox);
+          vm.runInContext(ch.code, sandbox, { timeout: 2000 });
+
+          const tp = sandbox.globalThis.TURBOPACK;
+          let targetModFn = null;
+          for (const entry of tp) {
+            if (!Array.isArray(entry)) continue;
+            for (let j = 1; j < entry.length; j += 2) {
+              if (typeof entry[j + 1] === 'function' && entry[j + 1].toString().includes('reverse().join')) {
+                targetModFn = entry[j + 1];
+                break;
+              }
+            }
+            if (targetModFn) break;
+          }
+          if (!targetModFn) continue;
+
+          for (const obj of rscObjs) {
+            let effectFn = null;
+            const capturedList = [];
+            const capturedMap = {};
+            const mockRequire = {
+              i() {
+                return new Proxy({}, {
+                  get(_, prop) {
+                    if (prop === 'useEffect') return (fn) => { effectFn = fn; };
+                    if (prop === 'S') return () => false;
+                    if (prop === 'l') {
+                      return (slot, val) => {
+                        if (typeof val === 'string' && val.length >= 16) {
+                          capturedMap[String(slot)] = val;
+                          capturedList.push(val);
+                        }
+                      };
+                    }
+                    if (prop === 'A') return () => {};
+                    if (prop === 'e') return '__SLOT_AXIS__';
+                    if (prop === 'Z') return '__SLOT_PITCH__';
+                    if (prop === 'default') {
+                      return (str) => {
+                        const digest = crypto.createHash('sha256').update(String(str)).digest();
+                        const words = [];
+                        for (let k = 0; k < 32; k += 4) words.push(digest.readInt32BE(k));
+                        return { words, sigBytes: 32 };
+                      };
+                    }
+                    return () => {};
+                  }
+                });
+              },
+              s(arr) {
+                if (!Array.isArray(arr)) return;
+                for (let k = 0; k < arr.length; k += 3) {
+                  if (typeof arr[k + 2] === 'function') {
+                    try { arr[k + 2](obj); } catch (e) { }
+                  }
+                }
+              }
+            };
+
+            try {
+              targetModFn(mockRequire);
+              if (typeof effectFn === 'function') effectFn();
+              const axis = capturedMap['__SLOT_AXIS__'] || capturedMap['0'] || capturedList[0];
+              const pitch = capturedMap['__SLOT_PITCH__'] || capturedMap['1'] || capturedList[1];
+              if (axis && pitch && axis !== pitch) {
+                return [axis, pitch];
+              }
+            } catch (e) { }
+          }
+        } catch (vmErr) {
+          console.warn('[LunarX] VM chunk key extraction warning:', vmErr.message);
+        }
+      }
+    } catch (err) {
+      console.warn('[LunarX] Chunk VM key extraction error:', err.message);
     }
-
-    // Strategy 2: Match Next.js null-key component arrays: ["$","$Lxx",null,{...}]
-    const rscNullRegex = /\["\$","\$L[a-zA-Z0-9]+",null,(\{.*?\})\]/g;
-    while ((match = rscNullRegex.exec(unescaped)) !== null) {
-      try {
-        const payload = JSON.parse(match[1]);
-        const k = this.decodeKeys(payload);
-        if (k && k[0] && k[1]) return k;
-      } catch (e) { }
-    }
-
-    // Strategy 3: Scan any JSON objects in unescaped script payloads
-    const jsonRegex = /\{("[a-zA-Z0-9_-]+":\s*(?:"[^"]*"|\d+|true|false|null)(?:,\s*"[a-zA-Z0-9_-]+":\s*(?:"[^"]*"|\d+|true|false|null))*)\}/g;
-    while ((match = jsonRegex.exec(unescaped)) !== null) {
-      try {
-        const obj = JSON.parse(match[0]);
-        const k = this.decodeKeys(obj);
-        if (k && k[0] && k[1]) return k;
-      } catch (e) { }
-    }
-
-    // Strategy 4: Larger JSON objects scan (objects with 100+ characters)
-    const anyObjRegex = /\{([^{}]{100,5000})\}/g;
-    while ((match = anyObjRegex.exec(unescaped)) !== null) {
-      try {
-        const obj = JSON.parse(match[0]);
-        const k = this.decodeKeys(obj);
-        if (k && k[0] && k[1]) return k;
-      } catch (e) { }
-    }
-
     return null;
   }
 
   // Self-healing bundle inspector: when LunarX rotates obfuscation constants in a Next.js deploy,
   // automatically fetch its static JS chunks and extract the updated salt, version, magic header, and blend parameters.
-  async syncDecoderConfigFromHtml(html, baseOrigin = 'https://lunarx.cz') {
+  async syncDecoderConfigFromHtml(html, baseOrigin = 'https://lunarx.cz', preloadedChunks = null) {
     if (!html) return null;
     try {
-      const chunkPaths = [...new Set(html.match(/\/_next\/static\/chunks\/[a-zA-Z0-9._-]+\.js/g) || [])];
-      if (!chunkPaths.length) return null;
-
-      const pyScript = `
-import requests, sys, json
-from concurrent.futures import ThreadPoolExecutor
-
-origin = sys.argv[1].rstrip('/')
-paths = json.loads(sys.argv[2])
-s = requests.Session()
-s.headers.update({
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-    'Accept': '*/*'
-})
-
-def fetch_one(p):
-    try:
-        r = s.get(origin + p, timeout=6)
-        if r.status_code == 200:
-            t = r.text
-            if ('reverse().join' in t and 'atob(' in t) or ('charCodeAt' in t and '\\x01' in t) or ('&255' in t and 'SHA256' in t):
-                return (p, t)
-    except Exception:
-        pass
-    return None
-
-out = []
-with ThreadPoolExecutor(max_workers=8) as ex:
-    for res in ex.map(fetch_one, paths[:60]):
-        if res:
-            out.append({'path': res[0], 'code': res[1]})
-sys.stdout.write(json.dumps(out))
-`;
-      const pyBin = process.platform === 'win32' ? 'python' : 'python3';
-      const rawJson = execFileSync(pyBin, ['-c', pyScript, baseOrigin, JSON.stringify(chunkPaths)], {
-        encoding: 'utf8',
-        maxBuffer: 25 * 1024 * 1024,
-        timeout: 15000
-      });
-      const matchedChunks = JSON.parse(rawJson || '[]');
-      if (!Array.isArray(matchedChunks) || matchedChunks.length === 0) return null;
+      const matchedChunks = Array.isArray(preloadedChunks)
+        ? preloadedChunks
+        : await this.fetchMatchingChunksFromHtml(html, baseOrigin);
+      if (matchedChunks.length === 0) return null;
 
       const updatedCfg = { ...this.decoderConfig };
       let changed = false;
@@ -1227,8 +1406,11 @@ sys.stdout.write(json.dumps(out))
       }
 
       if (changed) {
-        console.log('[LunarX] Auto-synced updated cipher decoder config from live Next.js chunks:', JSON.stringify(updatedCfg));
+        const actuallyChanged = JSON.stringify(updatedCfg) !== JSON.stringify(this.decoderConfig);
         this.decoderConfig = updatedCfg;
+        if (actuallyChanged) {
+          console.log('[LunarX] Auto-synced updated cipher decoder config from live Next.js chunks:', JSON.stringify(updatedCfg));
+        }
         return updatedCfg;
       }
     } catch (err) {
@@ -1237,14 +1419,23 @@ sys.stdout.write(json.dumps(out))
     return null;
   }
 
-  // Universal HTML fetcher with cross-platform multi-engine fallback for dynamic key extraction
-  async fetchHtml(targetUrl) {
+  // Universal non-blocking HTML fetcher with native HTTP(S) first and async subprocess fallbacks
+  async fetchHtml(targetUrl, _depth = 0) {
+    if (_depth > 3) return '';
     const isValidLunarHtml = (body) =>
       body &&
       !body.includes('Just a moment...') &&
       (body.includes('$L') || body.includes('self.__next_f'));
 
-    // Engine 1: Python requests via child_process.execFileSync
+    // Engine 1: Fast native Node HTTPS/HTTP fetch with gzip/deflate support
+    try {
+      const html = await this.fetchTextUrl(targetUrl, 8000, 3);
+      if (isValidLunarHtml(html)) {
+        return html;
+      }
+    } catch (e) { }
+
+    // Engine 2: Non-blocking Python requests fallback
     try {
       const pyScript = `
 import requests, sys
@@ -1261,7 +1452,7 @@ except Exception:
     pass
 `;
       const pyBin = process.platform === 'win32' ? 'python' : 'python3';
-      const output = execFileSync(pyBin, ['-c', pyScript, targetUrl], {
+      const { stdout: output } = await execFileAsync(pyBin, ['-c', pyScript, targetUrl], {
         encoding: 'utf8',
         maxBuffer: 20 * 1024 * 1024,
         timeout: 9000
@@ -1271,7 +1462,7 @@ except Exception:
       }
     } catch (pyErr) { }
 
-    // Engine 2: Cross-platform curl with --compressed and modern browser headers
+    // Engine 3: Non-blocking curl fallback
     try {
       const curlBin = process.platform === 'win32' ? 'curl.exe' : 'curl';
       const cmd = [
@@ -1281,7 +1472,7 @@ except Exception:
         '-H', 'Accept-Language: en-US,en;q=0.9',
         targetUrl
       ];
-      const output = execFileSync(curlBin, cmd, {
+      const { stdout: output } = await execFileAsync(curlBin, cmd, {
         encoding: 'utf8',
         maxBuffer: 20 * 1024 * 1024,
         timeout: 9000
@@ -1291,45 +1482,19 @@ except Exception:
       }
     } catch (curlErr) { }
 
-    // Engine 3: Native https.get with redirects
-    try {
-      const html = await new Promise((resolve, reject) => {
-        const client = targetUrl.startsWith('https://') ? https : http;
-        const headers = {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
-        };
-        const req = client.get(targetUrl, { headers }, res => {
-          if ([301, 302, 307, 308].includes(res.statusCode) && res.headers.location) {
-            const redirect = res.headers.location.startsWith('http')
-              ? res.headers.location
-              : new URL(res.headers.location, targetUrl).href;
-            res.resume();
-            return resolve(this.fetchHtml(redirect));
-          }
-          let data = '';
-          res.on('data', chunk => data += chunk);
-          res.on('end', () => resolve(data));
-        });
-        req.on('error', reject);
-        req.setTimeout(8000, () => {
-          req.destroy();
-          reject(new Error('HTML request timeout'));
-        });
-      });
-      if (isValidLunarHtml(html)) {
-        return html;
-      }
-    } catch (e) { }
-
     return '';
   }
 
-  // Obtain live decryption keys with automatic multi-domain, multi-slug, and self-healing chunk fallback
+  // Obtain live decryption keys with automatic multi-domain, multi-slug, and self-healing chunk/VM fallback
   async getDecryptionKeys(anilistId, forceRefresh = false) {
     // 1. Check cached session keys (valid for 15 minutes unless forceRefresh requested)
     if (!forceRefresh && this.globalKeys && (Date.now() - this.globalKeys.timestamp < 15 * 60 * 1000)) {
       return [this.globalKeys.axis, this.globalKeys.pitch];
+    }
+
+    // Back off after failed refresh attempts to avoid hammering upstream pages and freezing responses
+    if (!forceRefresh && this._lastFailedKeyRefreshAt && (Date.now() - this._lastFailedKeyRefreshAt < this._keyRefreshCooldownMs)) {
+      return [this.axis, this.pitch];
     }
 
     // Deduplicate concurrent key refreshes across simultaneous player requests
@@ -1353,9 +1518,7 @@ except Exception:
           'one-piece',
           'solo-leveling',
           'jujutsu-kaisen',
-          'naruto',
-          'attack-on-titan',
-          'demon-slayer'
+          'naruto'
         ];
 
         // Prioritize primary show slug first, then proven stable slugs (one-piece works reliably on lunarx.cz)
@@ -1375,13 +1538,18 @@ except Exception:
                 let keys = this.extractKeysFromHtml(html);
                 if ((!keys || !keys[0] || !keys[1]) && !chunkSyncedOnce) {
                   chunkSyncedOnce = true;
-                  const newCfg = await this.syncDecoderConfigFromHtml(html, origin);
+                  const preloadedChunks = await this.fetchMatchingChunksFromHtml(html, origin);
+                  const newCfg = await this.syncDecoderConfigFromHtml(html, origin, preloadedChunks);
                   if (newCfg) {
                     keys = this.extractKeysFromHtml(html);
+                  }
+                  if (!keys || !keys[0] || !keys[1]) {
+                    keys = await this.extractKeysViaChunkVm(html, origin, preloadedChunks);
                   }
                 }
                 if (keys && keys[0] && keys[1]) {
                   console.log(`[LunarX] Extracted live cipher keys via ${origin} slug "${slug}"`);
+                  this._lastFailedKeyRefreshAt = 0;
                   this.globalKeys = { axis: keys[0], pitch: keys[1], timestamp: Date.now() };
                   this.axis = keys[0];
                   this.pitch = keys[1];
@@ -1436,6 +1604,7 @@ except Exception:
                 console.log('[LunarX] Remote keys are older than current live keys, keeping current verified keys');
               } else {
                 console.log('[LunarX] Successfully synced cipher keys from remote repository');
+                this._lastFailedKeyRefreshAt = 0;
                 if (parsed.decoderConfig && parsed.decoderConfig.salt && parsed.decoderConfig.version) {
                   this.decoderConfig = { ...DEFAULT_DECODER_CONFIG, ...parsed.decoderConfig };
                 }
@@ -1451,6 +1620,7 @@ except Exception:
           console.warn('[LunarX] Remote key sync failed:', remoteErr.message);
         }
 
+        this._lastFailedKeyRefreshAt = Date.now();
         return [this.axis, this.pitch];
       } finally {
         this._keyRefreshPromise = null;
@@ -1660,7 +1830,7 @@ except Exception:
   }
 
   // Helper to resolve and decrypt 3rdprovider stream (Flixcloud / Zen)
-  async resolve3rdProvider(id, ep, liveAxis, livePitch, fallbackSubtitles = [], type = 'sub') {
+  async resolve3rdProvider(id, ep, liveAxis, livePitch, fallbackSubtitles = [], type = 'sub', allowKeyRefresh = true) {
     const aParam = type === 'dub' ? '1' : '0';
     const apiPath = `/api/3rdprovider?anilist=${id}&episode=${ep}&m3u8=true&a=${aParam}&audio=${type}`;
     try {
@@ -1674,8 +1844,8 @@ except Exception:
 
         let decrypted3rd = this.decryptM3u8(res3rd.stream_data.m3u8_url, liveAxis, livePitch);
 
-        // If decryption failed with current keys, try refreshing keys
-        if (!decrypted3rd) {
+        // If decryption failed with current keys, optionally refresh live keys once
+        if (!decrypted3rd && allowKeyRefresh) {
           console.log('[LunarX] 3rdprovider decryption failed, refreshing live keys...');
           const [refreshedAxis, refreshedPitch] = await this.getDecryptionKeys(id, true);
           decrypted3rd = this.decryptM3u8(res3rd.stream_data.m3u8_url, refreshedAxis, refreshedPitch);
@@ -1714,16 +1884,30 @@ except Exception:
             ? res3rd.stream_data.subtitles
             : (Array.isArray(res3rd.subtitles) ? res3rd.subtitles : []);
 
-          const subs = rawSubs
-            .filter(s => s && s.url && !String(s.language || s.lang || '').toLowerCase().includes('thumb'))
-            .map((s, idx) => ({
+          const filteredSubs = rawSubs
+            .filter(s => s && s.url && !String(s.language || s.lang || '').toLowerCase().includes('thumb'));
+          const isDialogueTrack = (s) => {
+            const label = String(s.title || s.language_name || s.label || '').toLowerCase();
+            return !label.includes('episode name') && !label.includes('signs');
+          };
+          const hasFullEng = filteredSubs.some(s => String(s.language || s.lang || '').toLowerCase().startsWith('en') && isDialogueTrack(s));
+          let pickedDefault = false;
+          const subs = filteredSubs.map((s, idx) => {
+            const label = s.title || s.language_name || s.label || s.language || s.lang || `Subtitle ${idx + 1}`;
+            const lang = s.language || s.lang || 'en';
+            const shouldDefault = hasFullEng
+              ? (!pickedDefault && lang.toLowerCase().startsWith('en') && isDialogueTrack(s))
+              : (!!s.is_default || idx === 0);
+            if (shouldDefault) pickedDefault = true;
+            return {
               id: `sub-3rd-${idx}`,
-              label: s.title || s.language_name || s.label || s.language || s.lang || `Subtitle ${idx + 1}`,
-              lang: s.language || s.lang || 'en',
+              label,
+              lang,
               url: s.url ? `/api/lunarx/proxy/subtitle?url=${encodeURIComponent(s.url)}` : '',
               rawUrl: s.url,
-              default: !!s.is_default || idx === 0
-            }));
+              default: shouldDefault
+            };
+          });
 
           // Parse intro / outro from stream chapters
           const rawChapters = Array.isArray(res3rd.stream_data?.chapters) ? res3rd.stream_data.chapters : [];
@@ -1792,21 +1976,14 @@ except Exception:
     let [liveAxis, livePitch] = await this.getDecryptionKeys(id);
 
     // Determine host order based on audio type (sub vs dub)
-    // Providers with verified clean MPEG-TS streams:
-    // 1. zuna (Megaplay / Nexabloom - clean 1080p TS for sub)
-    // 2. 3rdprovider (Flixcloud / Zen - primary verified dub & multi-audio)
-    // 3. yuki (Megaplay / Nexabloom / Veloxcdn - clean 1080p/720p TS for sub & dub)
-    // 4. nero (Megavid - primary LunarX dub/sub provider)
-    // 5. loli (Echovideo - clean 1080p/720p TS)
-    // 6. sora (Krussdomi - clean TS)
     let hostsToTry = [];
     if (type === 'dub') {
       const preferredHost = (requestedHost && requestedHost !== 'zuna') ? requestedHost : '3rdprovider';
-      hostsToTry = [preferredHost, '3rdprovider', 'yuki', 'nero', 'loli', 'sora'].filter(
+      hostsToTry = [preferredHost, '3rdprovider', 'nero', 'yuki', 'loli', 'sora'].filter(
         (h, idx, self) => self.indexOf(h) === idx && h !== 'zuna'
       );
     } else {
-      hostsToTry = [requestedHost, 'zuna', 'yuki', 'nero', '3rdprovider', 'loli', 'sora'].filter(
+      hostsToTry = [requestedHost, '3rdprovider', 'nero', 'zuna', 'yuki', 'loli', 'sora'].filter(
         (h, idx, self) => self.indexOf(h) === idx
       );
     }
@@ -1814,187 +1991,194 @@ except Exception:
     let lastError = null;
     let fallbackSubtitles = [];
 
-    for (const host of hostsToTry) {
-      // Keep liveAxis/livePitch synced in case an earlier provider refreshed keys
-      liveAxis = this.axis || liveAxis;
-      livePitch = this.pitch || livePitch;
-
-      try {
-        // If 3rdprovider is in the list, resolve via 3rdprovider handler
-        if (host === '3rdprovider') {
-          const direct3rd = await this.resolve3rdProvider(id, ep, liveAxis, livePitch, fallbackSubtitles, type);
-          if (direct3rd) return direct3rd;
-          continue;
-        }
-
-        const path = `/api/animes/vermillion/sources?id=${id}&host=${host}&epNum=${ep}&type=${type}`;
-        const res = await this.get(path);
-
-        if (res.success && res.data) {
-          const rawSource = Array.isArray(res.data.sources) && res.data.sources[0];
-          let candidateStreamUrl = null;
-
-          if (Array.isArray(res.data.subtitles) && res.data.subtitles.length > 0 && fallbackSubtitles.length === 0) {
-            fallbackSubtitles = res.data.subtitles.map((sub, i) => ({
-              id: sub.id || `sub-${i}`,
-              label: sub.label || sub.lang || `Subtitle ${i + 1}`,
-              lang: sub.lang || 'en',
-              url: sub.url ? `/api/lunarx/proxy/subtitle?url=${encodeURIComponent(sub.url)}` : '',
-              rawUrl: sub.url,
-              default: !!sub.default
-            }));
+    const tryHostPass = async (passAxis, passPitch) => {
+      let sawCipherFailure = false;
+      for (const host of hostsToTry) {
+        try {
+          if (host === '3rdprovider') {
+            const direct3rd = await this.resolve3rdProvider(id, ep, passAxis, passPitch, fallbackSubtitles, type, false);
+            if (direct3rd) return { result: direct3rd, sawCipherFailure };
+            continue;
           }
 
-          // 1. Direct plain URL
-          if (rawSource && rawSource.url && (rawSource.url.startsWith('http://') || rawSource.url.startsWith('https://'))) {
-            candidateStreamUrl = rawSource.url;
-          }
+          const path = `/api/animes/vermillion/sources?id=${id}&host=${host}&epNum=${ep}&type=${type}`;
+          const res = await this.get(path);
 
-          // 2. Cipher decrypt using live keys
-          if (!candidateStreamUrl && rawSource && rawSource.url) {
-            let dec = this.decryptM3u8(rawSource.url, liveAxis, livePitch);
-            // If decryption failed, try force-refreshing keys and re-decrypt
-            if (!dec) {
-              console.log(`[LunarX] Decryption failed for host "${host}", refreshing live keys...`);
-              const refreshed = await this.getDecryptionKeys(id, true);
-              liveAxis = refreshed[0];
-              livePitch = refreshed[1];
-              dec = this.decryptM3u8(rawSource.url, liveAxis, livePitch);
+          if (res.success && res.data) {
+            const rawSource = Array.isArray(res.data.sources) && res.data.sources[0];
+            let candidateStreamUrl = null;
+
+            if (Array.isArray(res.data.subtitles) && res.data.subtitles.length > 0 && fallbackSubtitles.length === 0) {
+              fallbackSubtitles = res.data.subtitles.map((sub, i) => ({
+                id: sub.id || `sub-${i}`,
+                label: sub.label || sub.lang || `Subtitle ${i + 1}`,
+                lang: sub.lang || 'en',
+                url: sub.url ? `/api/lunarx/proxy/subtitle?url=${encodeURIComponent(sub.url)}` : '',
+                rawUrl: sub.url,
+                default: !!sub.default
+              }));
             }
-            if (dec && (dec.startsWith('http://') || dec.startsWith('https://'))) {
-              candidateStreamUrl = dec;
-            } else {
-              this.cache.delete(`GET:${path}`);
+
+            // 1. Direct plain URL
+            if (rawSource && rawSource.url && (rawSource.url.startsWith('http://') || rawSource.url.startsWith('https://'))) {
+              candidateStreamUrl = rawSource.url;
             }
-          }
 
-          // 3. Dramahot subtitle master derivation (for sub only)
-          if (!candidateStreamUrl && type !== 'dub' && Array.isArray(res.data.subtitles)) {
-            const dramahotSub = res.data.subtitles.find(s => s.url && s.url.includes('dramahot.top'));
-            if (dramahotSub) {
-              candidateStreamUrl = dramahotSub.url.replace('/v/', '/p/').replace(/\/subs\/.*$/, '/master.m3u8');
-            }
-          }
-
-          // Determine upstream referer and origin for stream verification and proxy routing
-          let reqReferer = res.data?.headers?.Referer;
-          let reqOrigin = res.data?.headers?.Origin;
-          if (candidateStreamUrl) {
-            if (
-              candidateStreamUrl.includes('flixcloud') ||
-              candidateStreamUrl.includes('vividcdn') ||
-              candidateStreamUrl.includes('fallencdn') ||
-              candidateStreamUrl.includes('matrixcdn') ||
-              candidateStreamUrl.includes('furrycdn') ||
-              candidateStreamUrl.includes('monsooncdn') ||
-              candidateStreamUrl.includes('quarrycdn') ||
-              candidateStreamUrl.includes('/_v8/') ||
-              candidateStreamUrl.includes('/_v7/')
-            ) {
-              reqReferer = 'https://lunarx.to/';
-              reqOrigin = 'https://lunarx.to';
-            } else if (host === 'nero' || candidateStreamUrl.includes('megavid')) {
-              reqReferer = reqReferer || 'https://animex.one/';
-              reqOrigin = reqOrigin || 'https://animex.one';
-            } else if (candidateStreamUrl.includes('dramahot') || candidateStreamUrl.includes('drama1.cfd') || candidateStreamUrl.includes('zokoanime')) {
-              reqReferer = 'https://zokoanime.video/';
-              reqOrigin = 'https://zokoanime.video';
-            } else if (
-              host === 'yuki' ||
-              host === 'zuna' ||
-              candidateStreamUrl.includes('nexabloom') ||
-              candidateStreamUrl.includes('veloxcdn') ||
-              candidateStreamUrl.includes('voyage') ||
-              candidateStreamUrl.includes('megaplay') ||
-              candidateStreamUrl.includes('horizon') ||
-              candidateStreamUrl.includes('broforgotsave') ||
-              candidateStreamUrl.includes('playercdn') ||
-              /\/anime\/[a-f0-9]{32}\//i.test(candidateStreamUrl) ||
-              /seg-\d+/i.test(candidateStreamUrl) ||
-              /-v\d+-a\d+/i.test(candidateStreamUrl) ||
-              /index-f\d+/i.test(candidateStreamUrl)
-            ) {
-              reqReferer = 'https://megaplay.buzz/';
-              reqOrigin = 'https://megaplay.buzz';
-            } else if (candidateStreamUrl.includes('krussdomi') || candidateStreamUrl.includes('kaa.lt')) {
-              reqReferer = 'https://kaa.lt/';
-              reqOrigin = 'https://kaa.lt';
-            } else if (candidateStreamUrl.includes('echovideo')) {
-              reqReferer = (reqReferer && reqReferer.includes('echovideo')) ? reqReferer : 'https://play.echovideo.ru/';
-              reqOrigin = 'https://play.echovideo.ru';
-            } else if (!reqReferer) {
-              reqReferer = 'https://lunarx.to/';
-              reqOrigin = 'https://lunarx.to';
-            }
-          }
-
-          // Verify playability of candidate stream before accepting
-          if (candidateStreamUrl) {
-            const isAlive = await this.verifyM3u8(candidateStreamUrl, reqReferer, reqOrigin);
-            if (!isAlive) {
-              console.warn(`[LunarX] Host "${host}" stream is unplayable/forbidden, trying next host...`);
-              this.cache.delete(`GET:${path}`);
-              candidateStreamUrl = null;
-            }
-          }
-
-          if (candidateStreamUrl) {
-            const subtitles = (res.data.subtitles || []).map((sub, i) => ({
-              id: sub.id || `sub-${i}`,
-              label: sub.label || sub.lang || `Subtitle ${i + 1}`,
-              lang: sub.lang || 'en',
-              url: sub.url ? `/api/stream/hls/sub.vtt?t=${encryptStreamToken({ u: sub.url, r: reqReferer, o: reqOrigin })}` : '',
-              default: !!sub.default
-            }));
-
-            const token = encryptStreamToken({
-              u: candidateStreamUrl,
-              r: reqReferer,
-              o: reqOrigin,
-              d: type === 'dub' ? 1 : 0
-            });
-            const finalStreamUrl = `/api/stream/hls/live.m3u8?t=${token}`;
-
-            let streamIntro = res.data.intro || null;
-            let streamOutro = res.data.outro || null;
-
-            // Enhance with AniSkip for frame-accurate OP/ED times (especially if provider returned generic/naive 0-90s)
-            try {
-              const malId = await this.getMalId(id);
-              if (malId) {
-                const aniSkipTimes = await this.fetchAniSkipTimes(malId, ep);
-                if (aniSkipTimes.intro) streamIntro = aniSkipTimes.intro;
-                if (aniSkipTimes.outro) streamOutro = aniSkipTimes.outro;
+            // 2. Cipher decrypt using pass keys (defer expensive key refresh until Pass 1 finishes)
+            if (!candidateStreamUrl && rawSource && rawSource.url) {
+              const dec = this.decryptM3u8(rawSource.url, passAxis, passPitch);
+              if (dec && (dec.startsWith('http://') || dec.startsWith('https://'))) {
+                candidateStreamUrl = dec;
+              } else {
+                sawCipherFailure = true;
+                this.cache.delete(`GET:${path}`);
               }
-            } catch (skipErr) {
-              // keep streamIntro/streamOutro
             }
 
-            return {
-              success: true,
-              anilistId: id,
-              episodeNumber: ep,
-              host: host,
-              type: type,
-              streamUrl: finalStreamUrl,
-              quality: rawSource?.quality || 'auto',
-              isM3U8: true,
-              intro: streamIntro,
-              outro: streamOutro,
-              chapters: Array.isArray(res.data.chapters) ? res.data.chapters : [],
-              subtitles: subtitles.length > 0 ? subtitles : fallbackSubtitles,
-              availableHosts: ['zuna', 'yuki', 'nero', 'sora', 'loli', '3rdprovider']
-            };
+            // 3. Dramahot subtitle master derivation (for sub only)
+            if (!candidateStreamUrl && type !== 'dub' && Array.isArray(res.data.subtitles)) {
+              const dramahotSub = res.data.subtitles.find(s => s.url && s.url.includes('dramahot.top'));
+              if (dramahotSub) {
+                candidateStreamUrl = dramahotSub.url.replace('/v/', '/p/').replace(/\/subs\/.*$/, '/master.m3u8');
+              }
+            }
+
+            // Determine upstream referer and origin for stream verification and proxy routing
+            let reqReferer = res.data?.headers?.Referer;
+            let reqOrigin = res.data?.headers?.Origin;
+            if (candidateStreamUrl) {
+              if (
+                candidateStreamUrl.includes('flixcloud') ||
+                candidateStreamUrl.includes('vividcdn') ||
+                candidateStreamUrl.includes('fallencdn') ||
+                candidateStreamUrl.includes('matrixcdn') ||
+                candidateStreamUrl.includes('furrycdn') ||
+                candidateStreamUrl.includes('monsooncdn') ||
+                candidateStreamUrl.includes('quarrycdn') ||
+                candidateStreamUrl.includes('/_v8/') ||
+                candidateStreamUrl.includes('/_v7/')
+              ) {
+                reqReferer = 'https://lunarx.to/';
+                reqOrigin = 'https://lunarx.to';
+              } else if (host === 'nero' || candidateStreamUrl.includes('megavid')) {
+                reqReferer = reqReferer || 'https://animex.one/';
+                reqOrigin = reqOrigin || 'https://animex.one';
+              } else if (candidateStreamUrl.includes('dramahot') || candidateStreamUrl.includes('drama1.cfd') || candidateStreamUrl.includes('zokoanime')) {
+                reqReferer = 'https://zokoanime.video/';
+                reqOrigin = 'https://zokoanime.video';
+              } else if (
+                host === 'yuki' ||
+                host === 'zuna' ||
+                candidateStreamUrl.includes('nexabloom') ||
+                candidateStreamUrl.includes('veloxcdn') ||
+                candidateStreamUrl.includes('voyage') ||
+                candidateStreamUrl.includes('megaplay') ||
+                candidateStreamUrl.includes('horizon') ||
+                candidateStreamUrl.includes('broforgotsave') ||
+                candidateStreamUrl.includes('playercdn') ||
+                /\/anime\/[a-f0-9]{32}\//i.test(candidateStreamUrl) ||
+                /seg-\d+/i.test(candidateStreamUrl) ||
+                /-v\d+-a\d+/i.test(candidateStreamUrl) ||
+                /index-f\d+/i.test(candidateStreamUrl)
+              ) {
+                reqReferer = 'https://megaplay.buzz/';
+                reqOrigin = 'https://megaplay.buzz';
+              } else if (candidateStreamUrl.includes('krussdomi') || candidateStreamUrl.includes('kaa.lt')) {
+                reqReferer = 'https://kaa.lt/';
+                reqOrigin = 'https://kaa.lt';
+              } else if (candidateStreamUrl.includes('echovideo')) {
+                reqReferer = (reqReferer && reqReferer.includes('echovideo')) ? reqReferer : 'https://play.echovideo.ru/';
+                reqOrigin = 'https://play.echovideo.ru';
+              } else if (!reqReferer) {
+                reqReferer = 'https://lunarx.to/';
+                reqOrigin = 'https://lunarx.to';
+              }
+            }
+
+            // Verify playability of candidate stream before accepting
+            if (candidateStreamUrl) {
+              const isAlive = await this.verifyM3u8(candidateStreamUrl, reqReferer, reqOrigin);
+              if (!isAlive) {
+                console.warn(`[LunarX] Host "${host}" stream is unplayable/forbidden, trying next host...`);
+                this.cache.delete(`GET:${path}`);
+                candidateStreamUrl = null;
+              }
+            }
+
+            if (candidateStreamUrl) {
+              const subtitles = (res.data.subtitles || []).map((sub, i) => ({
+                id: sub.id || `sub-${i}`,
+                label: sub.label || sub.lang || `Subtitle ${i + 1}`,
+                lang: sub.lang || 'en',
+                url: sub.url ? `/api/stream/hls/sub.vtt?t=${encryptStreamToken({ u: sub.url, r: reqReferer, o: reqOrigin })}` : '',
+                default: !!sub.default
+              }));
+
+              const token = encryptStreamToken({
+                u: candidateStreamUrl,
+                r: reqReferer,
+                o: reqOrigin,
+                d: type === 'dub' ? 1 : 0
+              });
+              const finalStreamUrl = `/api/stream/hls/live.m3u8?t=${token}`;
+
+              let streamIntro = res.data.intro || null;
+              let streamOutro = res.data.outro || null;
+
+              // Enhance with AniSkip for frame-accurate OP/ED times
+              try {
+                const malId = await this.getMalId(id);
+                if (malId) {
+                  const aniSkipTimes = await this.fetchAniSkipTimes(malId, ep);
+                  if (aniSkipTimes.intro) streamIntro = aniSkipTimes.intro;
+                  if (aniSkipTimes.outro) streamOutro = aniSkipTimes.outro;
+                }
+              } catch (skipErr) { }
+
+              return {
+                result: {
+                  success: true,
+                  anilistId: id,
+                  episodeNumber: ep,
+                  host: host,
+                  type: type,
+                  streamUrl: finalStreamUrl,
+                  quality: rawSource?.quality || 'auto',
+                  isM3U8: true,
+                  intro: streamIntro,
+                  outro: streamOutro,
+                  chapters: Array.isArray(res.data.chapters) ? res.data.chapters : [],
+                  subtitles: subtitles.length > 0 ? subtitles : fallbackSubtitles,
+                  availableHosts: ['zuna', 'yuki', 'nero', 'sora', 'loli', '3rdprovider']
+                },
+                sawCipherFailure
+              };
+            }
           }
+        } catch (err) {
+          lastError = err;
         }
-      } catch (err) {
-        lastError = err;
+      }
+      return { result: null, sawCipherFailure };
+    };
+
+    // Pass 1: fast resolution using current keys without blocking on HTML scrapes
+    const pass1 = await tryHostPass(liveAxis, livePitch);
+    if (pass1.result) return pass1.result;
+
+    // Pass 2: if decryption failed across providers, force-refresh live keys once and retry
+    if (pass1.sawCipherFailure) {
+      console.log(`[LunarX] Stream cipher mismatch for Anime #${id} Ep #${ep}, refreshing live keys...`);
+      const [refreshedAxis, refreshedPitch] = await this.getDecryptionKeys(id, true);
+      if (refreshedAxis !== liveAxis || refreshedPitch !== livePitch) {
+        const pass2 = await tryHostPass(refreshedAxis, refreshedPitch);
+        if (pass2.result) return pass2.result;
       }
     }
 
     // Safety net: Try 3rdprovider directly if not tried yet
     if (!hostsToTry.includes('3rdprovider')) {
-      const direct3rd = await this.resolve3rdProvider(id, ep, liveAxis, livePitch, fallbackSubtitles, type);
+      const direct3rd = await this.resolve3rdProvider(id, ep, this.axis || liveAxis, this.pitch || livePitch, fallbackSubtitles, type, false);
       if (direct3rd) return direct3rd;
     }
 
@@ -2013,9 +2197,10 @@ except Exception:
       }
     }
 
-    // Safety net 2: If no sources found for this specific ID (common for upcoming seasonal / franchise stubs),
-    // check relations or franchise prequels/search to stream the available franchise entry
-    try {
+    // Safety net 2: At most 1 hop of franchise/prequel fallback so unavailable entries don't cascade
+    const numericVisitedCount = [...visitedIds].filter(v => typeof v === 'number').length;
+    const keyRefreshCoolingDown = !!(this._lastFailedKeyRefreshAt && (Date.now() - this._lastFailedKeyRefreshAt < this._keyRefreshCooldownMs));
+    if (numericVisitedCount <= 1 && !keyRefreshCoolingDown) try {
       console.log(`[LunarX] No direct sources for Anime #${id}, checking franchise relations/prequels...`);
       const media = await this.getAniListMedia(id);
       if (media && Array.isArray(media.seasons) && media.seasons.length > 0) {
