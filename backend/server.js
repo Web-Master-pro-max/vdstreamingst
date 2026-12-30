@@ -402,8 +402,6 @@ function cleanupOldUploads() {
   }
 }
 
-// Run cleanup immediately on server boot, then scheduled every 6 hours
 // Run cleanup immediately on server boot, then scheduled every 2 hours
 cleanupOldUploads();
-setInterval(cleanupOldUploads, 6 * 60 * 60 * 1000);
 setInterval(cleanupOldUploads, 2 * 60 * 60 * 1000);

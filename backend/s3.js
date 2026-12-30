@@ -202,9 +202,6 @@ async function uploadToS3(key, buffer, mimeType, storageTypeOverride, storagePat
 }
 
 /**
- * Prune stale raw upload files, abandoned chunk/transcode folders, and zero-byte orphan temp files.
- */
-/**
  * Check available filesystem space for a directory (walks up to nearest existing parent).
  */
 function checkDiskSpace(targetDir, requiredBytes = 0) {
@@ -240,7 +237,6 @@ function checkDiskSpace(targetDir, requiredBytes = 0) {
  * Prune stale raw upload files, abandoned chunk/transcode folders, and zero-byte orphan temp files.
  */
 function pruneUploadRoots({
-  maxAgeMs = 2 * 24 * 60 * 60 * 1000,
   maxAgeMs = 24 * 60 * 60 * 1000,
   transcodeDirMaxAgeMs = 6 * 60 * 60 * 1000,
   untaggedRawMaxAgeMs = 6 * 60 * 60 * 1000,
@@ -281,7 +277,6 @@ function pruneUploadRoots({
         const isOrphanUntaggedRaw = stats.isFile() && file.startsWith('raw-') && !/ep_\d+/.test(file) && ageMs > untaggedRawMaxAgeMs;
         const isStaleTranscode = isTranscodeDir && ageMs > transcodeDirMaxAgeMs;
 
-        if ((ageMs > maxAgeMs && (isRawVideo || isChunkDir || isTranscodeDir)) || isOrphanEmptyRaw) {
         if ((ageMs > maxAgeMs && (isRawVideo || isChunkDir)) || isStaleTranscode || isOrphanEmptyRaw || isOrphanUntaggedRaw) {
           if (stats.isDirectory()) {
             fs.rmSync(filePath, { recursive: true, force: true });

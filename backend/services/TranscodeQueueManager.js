@@ -293,7 +293,6 @@ class TranscodeQueueManager {
           const uploadMatch = line.match(/UPLOADING_S3\s+([\d.]+)%(?:\s*\((.*)\))?/i);
 
           const now = Date.now();
-          if (transcodeMatch && (now - lastProgressUpdateTime > 1000)) {
           if (transcodeMatch && (now - lastProgressUpdateTime > 2500)) {
             lastProgressUpdateTime = now;
             const pct = parseFloat(transcodeMatch[1]);
@@ -311,7 +310,6 @@ class TranscodeQueueManager {
                 })
               }
             }).catch(() => { });
-          } else if (uploadMatch && (now - lastProgressUpdateTime > 1000)) {
           } else if (uploadMatch && (now - lastProgressUpdateTime > 2500)) {
             lastProgressUpdateTime = now;
             const pct = parseFloat(uploadMatch[1]);
@@ -369,16 +367,6 @@ class TranscodeQueueManager {
           try {
             const ep = await prisma.episode.findUnique({ where: { id: episodeId } });
             if (ep && (ep.transcodeStatus === 'PROCESSING' || ep.transcodeStatus === 'PENDING')) {
-              await prisma.episode.update({
-                where: { id: episodeId },
-                data: {
-                  transcodeStatus: 'FAILED',
-                  stageDetails: JSON.stringify({
-                    uploadServer: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' },
-                    transcoding: { percent: 0, speed: 'Terminated or cancelled', eta: 0, status: 'FAILED', error: 'Transcode process stopped or killed' },
-                    uploadS3: { percent: 0, speed: '0 MB/s', eta: 0, status: 'FAILED' }
-                  })
-                }
               await updateEpisodeWithRetry(episodeId, {
                 transcodeStatus: 'FAILED',
                 stageDetails: JSON.stringify({
@@ -434,19 +422,11 @@ class TranscodeQueueManager {
             }
 
             try {
-              await prisma.episode.update({
-                where: { id: episodeId },
-                data: completeData
-              });
               await updateEpisodeWithRetry(episodeId, completeData);
             } catch (err) {
               if (completeData.localUrl && err.message && err.message.includes('localUrl')) {
                 console.warn(`[QueueManager] Retrying completion update without localUrl for Ep ${episodeId}...`);
                 delete completeData.localUrl;
-                await prisma.episode.update({
-                  where: { id: episodeId },
-                  data: completeData
-                });
                 await updateEpisodeWithRetry(episodeId, completeData);
               } else {
                 throw err;
@@ -488,12 +468,6 @@ class TranscodeQueueManager {
               }
             } catch (e) { }
           }
-          await prisma.episode.update({
-            where: { id: episodeId },
-            data: {
-              transcodeStatus: 'FAILED',
-              stageDetails: JSON.stringify(stageObj)
-            }
           await updateEpisodeWithRetry(episodeId, {
             transcodeStatus: 'FAILED',
             stageDetails: JSON.stringify(stageObj)
@@ -505,16 +479,6 @@ class TranscodeQueueManager {
     } catch (spawnErr) {
       console.error(`❌ [QueueManager] Critical spawn error for Episode ${episodeId}:`, spawnErr);
       try {
-        await prisma.episode.update({
-          where: { id: episodeId },
-          data: {
-            transcodeStatus: 'FAILED',
-            stageDetails: JSON.stringify({
-              uploadServer: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' },
-              transcoding: { percent: 0, speed: spawnErr.message.substring(0, 80), eta: 0, status: 'FAILED', error: spawnErr.message },
-              uploadS3: { percent: 0, speed: '0 MB/s', eta: 0, status: 'PENDING' }
-            })
-          }
         await updateEpisodeWithRetry(episodeId, {
           transcodeStatus: 'FAILED',
           stageDetails: JSON.stringify({

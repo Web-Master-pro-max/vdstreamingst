@@ -461,7 +461,6 @@ def _run_ffmpeg_rendition(input_file, output_dir, rendition, encoder, total_dura
                     speed_val = val.strip()
 
                 now = time.time()
-                if (now - last_report_time) >= 1.0:
                 if (now - last_report_time) >= 2.5:
                     last_report_time = now
                     if total_duration > 0:

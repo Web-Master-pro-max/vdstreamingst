@@ -608,8 +608,6 @@ async function handleUploadEpisode(isResume = false) {
                         uploadedChunks.push(chunkIndex);
                     } catch (err) {
                         console.warn(`Chunk ${chunkIndex} attempt ${attempts} failed:`, err);
-                        // Do not retry non-retryable auth/client errors
-                        if (err.status && [400, 401, 403, 404, 413].includes(err.status)) {
                         // Do not retry non-retryable auth/client/storage errors
                         if (err.status && [400, 401, 403, 404, 413, 507].includes(err.status)) {
                             workerError = err;
