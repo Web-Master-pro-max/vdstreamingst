@@ -10,6 +10,8 @@ const {
   registerExtraStoragePath,
   normalizePlatformPath,
   moveFileSafe,
+  checkDiskSpace,
+  pruneUploadRoots,
 } = require('../s3');
 const { authenticate, requireAdmin } = require('../middleware/auth');
 const transcodeQueueManager = require('../services/TranscodeQueueManager');
@@ -30,6 +32,22 @@ function safeUnlink(filePath) {
   } catch (e) { }
 }
 
+/**
+ * Guard routes against writing into a full disk by rejecting early with HTTP 507.
+ */
+function ensureDiskSpaceOrReject(res, targetDir, requiredBytes, cleanupFilePath = null) {
+  const disk = checkDiskSpace(targetDir, requiredBytes);
+  if (!disk.sufficient) {
+    if (cleanupFilePath) safeUnlink(cleanupFilePath);
+    const reqGB = (requiredBytes / (1024 ** 3)).toFixed(2);
+    res.status(507).json({
+      error: `Insufficient server disk space (${disk.availableGB} GB free, need ~${reqGB} GB). Please clean old uploads or expand storage.`
+    });
+    return false;
+  }
+  return true;
+}
+
 // Multer config for image and video files (posters/banners) - in-memory
 const imageUpload = multer({
   storage: multer.memoryStorage(),
@@ -43,11 +61,16 @@ const videoStorage = multer.diskStorage({
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
+    req._videoUploadDir = dir;
     cb(null, dir);
   },
   filename: function (req, file, cb) {
     const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
-    cb(null, 'raw-' + uniqueSuffix + path.extname(file.originalname));
+    const fileName = 'raw-' + uniqueSuffix + path.extname(file.originalname);
+    if (req._pendingRawUploads && req._videoUploadDir) {
+      req._pendingRawUploads.add(path.join(req._videoUploadDir, fileName));
+    }
+    cb(null, fileName);
   }
 });
 
@@ -55,6 +78,40 @@ const videoUpload = multer({
   storage: videoStorage,
   limits: { fileSize: 5 * 1024 * 1024 * 1024 } // 5GB limit
 });
+
+/**
+ * Wrap videoUpload.single(fieldName) to unlink 0-byte or partial raw-* temp files
+ * immediately when Multer errors (e.g. ENOSPC) or the client aborts mid-upload.
+ */
+function handleVideoUpload(fieldName) {
+  const middleware = videoUpload.single(fieldName);
+  return (req, res, next) => {
+    req._pendingRawUploads = new Set();
+    let cleanedUp = false;
+    const cleanupPending = () => {
+      if (cleanedUp || !req._pendingRawUploads) return;
+      cleanedUp = true;
+      for (const filePath of req._pendingRawUploads) {
+        safeUnlink(filePath);
+      }
+      req._pendingRawUploads.clear();
+    };
+    const onClose = () => {
+      if (!res.writableEnded) {
+        setImmediate(cleanupPending);
+      }
+    };
+    res.once('close', onClose);
+    middleware(req, res, (err) => {
+      if (err) {
+        res.removeListener('close', onClose);
+        cleanupPending();
+        return next(err);
+      }
+      next();
+    });
+  };
+}
 
 // GET /api/admin/shows - Fetch all shows for lists
 router.get('/shows', authenticate, requireAdmin, async (req, res) => {
@@ -187,6 +244,13 @@ const episodeUploadHandler = async (req, res) => {
     }
 
     const rawVideoPath = req.file.path; // Local disk path in shared volume
+    if (req._pendingRawUploads) req._pendingRawUploads.delete(rawVideoPath);
+
+    const requiredTranscodeBytes = Math.max(512 * 1024 * 1024, Math.round((req.file.size || 0) * 1.15));
+    if (!ensureDiskSpaceOrReject(res, path.dirname(rawVideoPath), requiredTranscodeBytes, rawVideoPath)) {
+      return;
+    }
+
     const effectiveStorageType = (storageType || process.env.STORAGE_TYPE || 'local').toLowerCase().trim();
     const effectiveLocalPath = normalizePlatformPath(localStoragePath || process.env.LOCAL_STORAGE_PATH || '');
     if (effectiveStorageType !== 's3' && effectiveLocalPath) {
@@ -262,10 +326,10 @@ const episodeUploadHandler = async (req, res) => {
 };
 
 // POST /api/admin/shows/:id/episodes - Add episode & upload raw video file (REST Path)
-router.post('/shows/:id/episodes', authenticate, requireAdmin, videoUpload.single('video'), episodeUploadHandler);
+router.post('/shows/:id/episodes', authenticate, requireAdmin, handleVideoUpload('video'), episodeUploadHandler);
 
 // POST /api/admin/upload-episode-video - Add episode & upload raw video file (Frontend Path Alias)
-router.post('/upload-episode-video', authenticate, requireAdmin, videoUpload.single('video'), episodeUploadHandler);
+router.post('/upload-episode-video', authenticate, requireAdmin, handleVideoUpload('video'), episodeUploadHandler);
 
 // GET /api/admin/upload-chunk-status - Check already uploaded chunk indices for resumability
 router.get('/upload-chunk-status', authenticate, requireAdmin, (req, res) => {
@@ -297,16 +361,23 @@ router.get('/upload-chunk-status', authenticate, requireAdmin, (req, res) => {
 });
 
 // POST /api/admin/upload-chunk - Upload individual chunk with resume support
-router.post('/upload-chunk', authenticate, requireAdmin, videoUpload.single('chunk'), (req, res) => {
+router.post('/upload-chunk', authenticate, requireAdmin, handleVideoUpload('chunk'), (req, res) => {
   try {
     const { uploadId, chunkIndex } = req.body;
     if (!uploadId || chunkIndex === undefined || !/^\d+$/.test(String(chunkIndex).trim()) || !req.file) {
-      if (req.file && req.file.path) safeUnlink(req.file.path);
+      if (req.file && req.file.path) {
+        if (req._pendingRawUploads) req._pendingRawUploads.delete(req.file.path);
+        safeUnlink(req.file.path);
+      }
       return res.status(400).json({ error: 'Valid uploadId, numeric chunkIndex, and chunk file are required.' });
     }
 
     const parsedChunkIndex = parseInt(String(chunkIndex).trim(), 10);
     const activeUploadsDir = getUploadsDir();
+    if (!ensureDiskSpaceOrReject(res, activeUploadsDir, 512 * 1024 * 1024, req.file.path)) {
+      if (req._pendingRawUploads) req._pendingRawUploads.delete(req.file.path);
+      return;
+    }
     const safeUploadId = String(uploadId).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 140);
     const chunksDir = path.join(activeUploadsDir, `chunks_${safeUploadId}`);
 
@@ -316,6 +387,7 @@ router.post('/upload-chunk', authenticate, requireAdmin, videoUpload.single('chu
 
     const targetChunkPath = path.join(chunksDir, `chunk_${parsedChunkIndex}`);
     moveFileSafe(req.file.path, targetChunkPath);
+    if (req._pendingRawUploads) req._pendingRawUploads.delete(req.file.path);
 
     return res.json({ success: true, chunkIndex: parsedChunkIndex });
   } catch (error) {
@@ -398,11 +470,20 @@ router.post('/upload-chunk-finalize', authenticate, requireAdmin, async (req, re
       return res.status(404).json({ error: 'Chunk folder not found. Please upload chunks again.' });
     }
 
+    let totalChunkBytes = 0;
     for (let i = 0; i < parsedTotalChunks; i++) {
       const cPath = path.join(chunksDir, `chunk_${i}`);
       if (!fs.existsSync(cPath)) {
         return res.status(400).json({ error: `Missing chunk ${i} of ${parsedTotalChunks}. Please resume upload.` });
       }
+      try {
+        totalChunkBytes += fs.statSync(cPath).size;
+      } catch (_) { }
+    }
+
+    const requiredFinalizeBytes = Math.max(512 * 1024 * 1024, Math.round(totalChunkBytes * 1.15));
+    if (!ensureDiskSpaceOrReject(res, activeUploadsDir, requiredFinalizeBytes)) {
+      return;
     }
 
     const cleanFileName = sanitizeFileName(fileName, 'video.mkv');
@@ -682,6 +763,12 @@ router.post('/tasks/:id/retry', authenticate, requireAdmin, async (req, res) => 
       return res.status(400).json({ error: 'Source raw video file not found in uploads folder. Please re-upload the episode video.' });
     }
 
+    const rawStats = fs.statSync(rawVideoPath);
+    const requiredRetryBytes = Math.max(512 * 1024 * 1024, Math.round(rawStats.size * 1.15));
+    if (!ensureDiskSpaceOrReject(res, path.dirname(rawVideoPath), requiredRetryBytes)) {
+      return;
+    }
+
     const s3FolderKey = `videos/show_${episode.showId}/ep_${episode.id}/`;
     const effectiveStorageType = (process.env.STORAGE_TYPE || 'local').toLowerCase().trim();
     const effectiveLocalPath = normalizePlatformPath(process.env.LOCAL_STORAGE_PATH || '');
@@ -850,7 +937,7 @@ router.post('/episodes/manual', authenticate, requireAdmin, async (req, res) => 
   }
 });
 
-// POST /api/admin/clean-uploads - Manual trigger to purge raw video files & temp chunk folders > 2 days old
+// POST /api/admin/clean-uploads - Manual trigger to purge stale raw files, temp chunks > 2 days old, & 0-byte orphans
 router.post('/clean-uploads', authenticate, requireAdmin, (req, res) => {
   try {
     const uploadRoots = getAllUploadRoots();
@@ -858,51 +945,11 @@ router.post('/clean-uploads', authenticate, requireAdmin, (req, res) => {
       return res.json({ message: 'Uploads directory is empty.', deletedCount: 0, freedMB: 0 });
     }
 
-    const now = Date.now();
-    const TWO_DAYS_MS = 2 * 24 * 60 * 60 * 1000; // 48 hours
-
-    let deletedCount = 0;
-    let freedBytes = 0;
-
-    for (const rootDir of uploadRoots) {
-      if (!fs.existsSync(rootDir)) continue;
-      const files = fs.readdirSync(rootDir);
-
-      files.forEach(file => {
-        // Never delete persistent application assets (videos, posters, banners, settings)
-        if (file === 'videos' || file === 'posters' || file === 'banners' || file === 'settings.json') {
-          return;
-        }
-
-        const filePath = path.join(rootDir, file);
-        try {
-          const stats = fs.statSync(filePath);
-          const ageMs = now - stats.mtimeMs;
-
-          if (ageMs > TWO_DAYS_MS) {
-            const isRawVideo = file.startsWith('raw-') || /\.(mkv|mp4|avi|mov|ts|m3u8)$/i.test(file);
-            const isChunkDir = stats.isDirectory() && file.startsWith('chunks_');
-            const isTranscodeDir = stats.isDirectory() && file.startsWith('transcode_');
-
-            if (isRawVideo || isChunkDir || isTranscodeDir) {
-              if (stats.isDirectory()) {
-                fs.rmSync(filePath, { recursive: true, force: true });
-              } else {
-                freedBytes += stats.size;
-                fs.unlinkSync(filePath);
-              }
-              deletedCount++;
-            }
-          }
-        } catch (err) { }
-      });
-    }
-
-    const freedMB = (freedBytes / (1024 * 1024)).toFixed(1);
+    const { deletedCount, freedMB } = pruneUploadRoots();
     return res.json({
-      message: `Storage cleanup complete. Removed ${deletedCount} item(s) older than 2 days, freed ~${freedMB} MB.`,
+      message: `Storage cleanup complete. Removed ${deletedCount} stale/orphan item(s), freed ~${freedMB} MB.`,
       deletedCount,
-      freedMB: parseFloat(freedMB)
+      freedMB
     });
   } catch (err) {
     console.error('Manual cleanup error:', err);

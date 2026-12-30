@@ -6,6 +6,21 @@ const { getUploadsDir, getAllUploadRoots, normalizePlatformPath } = require('../
 const redis = require('../redis');
 const prisma = new PrismaClient();
 
+async function updateEpisodeWithRetry(episodeId, data, retries = 3) {
+  const delays = [500, 1500, 3000];
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await prisma.episode.update({ where: { id: episodeId }, data });
+    } catch (err) {
+      if (attempt === retries) {
+        console.error(`[QueueManager] Failed DB update for Ep ${episodeId} after ${retries + 1} attempts:`, err.message);
+        throw err;
+      }
+      await new Promise(r => setTimeout(r, delays[attempt] || 2000));
+    }
+  }
+}
+
 function getPythonExecutable() {
   if (process.env.PYTHON_EXECUTABLE && process.env.PYTHON_EXECUTABLE.trim()) {
     return process.env.PYTHON_EXECUTABLE.trim();
@@ -279,6 +294,7 @@ class TranscodeQueueManager {
 
           const now = Date.now();
           if (transcodeMatch && (now - lastProgressUpdateTime > 1000)) {
+          if (transcodeMatch && (now - lastProgressUpdateTime > 2500)) {
             lastProgressUpdateTime = now;
             const pct = parseFloat(transcodeMatch[1]);
             let spd = transcodeMatch[2] ? transcodeMatch[2].trim() : 'Processing';
@@ -296,6 +312,7 @@ class TranscodeQueueManager {
               }
             }).catch(() => { });
           } else if (uploadMatch && (now - lastProgressUpdateTime > 1000)) {
+          } else if (uploadMatch && (now - lastProgressUpdateTime > 2500)) {
             lastProgressUpdateTime = now;
             const pct = parseFloat(uploadMatch[1]);
             let spd = uploadMatch[2] ? uploadMatch[2].trim() : 'Uploading';
@@ -362,6 +379,13 @@ class TranscodeQueueManager {
                     uploadS3: { percent: 0, speed: '0 MB/s', eta: 0, status: 'FAILED' }
                   })
                 }
+              await updateEpisodeWithRetry(episodeId, {
+                transcodeStatus: 'FAILED',
+                stageDetails: JSON.stringify({
+                  uploadServer: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' },
+                  transcoding: { percent: 0, speed: 'Terminated or cancelled', eta: 0, status: 'FAILED', error: 'Transcode process stopped or killed' },
+                  uploadS3: { percent: 0, speed: '0 MB/s', eta: 0, status: 'FAILED' }
+                })
               });
             }
           } catch (e) { }
@@ -414,6 +438,7 @@ class TranscodeQueueManager {
                 where: { id: episodeId },
                 data: completeData
               });
+              await updateEpisodeWithRetry(episodeId, completeData);
             } catch (err) {
               if (completeData.localUrl && err.message && err.message.includes('localUrl')) {
                 console.warn(`[QueueManager] Retrying completion update without localUrl for Ep ${episodeId}...`);
@@ -422,6 +447,7 @@ class TranscodeQueueManager {
                   where: { id: episodeId },
                   data: completeData
                 });
+                await updateEpisodeWithRetry(episodeId, completeData);
               } else {
                 throw err;
               }
@@ -468,6 +494,9 @@ class TranscodeQueueManager {
               transcodeStatus: 'FAILED',
               stageDetails: JSON.stringify(stageObj)
             }
+          await updateEpisodeWithRetry(episodeId, {
+            transcodeStatus: 'FAILED',
+            stageDetails: JSON.stringify(stageObj)
           });
         } catch (e) { }
 
@@ -486,6 +515,13 @@ class TranscodeQueueManager {
               uploadS3: { percent: 0, speed: '0 MB/s', eta: 0, status: 'PENDING' }
             })
           }
+        await updateEpisodeWithRetry(episodeId, {
+          transcodeStatus: 'FAILED',
+          stageDetails: JSON.stringify({
+            uploadServer: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' },
+            transcoding: { percent: 0, speed: spawnErr.message.substring(0, 80), eta: 0, status: 'FAILED', error: spawnErr.message },
+            uploadS3: { percent: 0, speed: '0 MB/s', eta: 0, status: 'PENDING' }
+          })
         });
       } catch (e) { }
       this.finishCurrentJob();

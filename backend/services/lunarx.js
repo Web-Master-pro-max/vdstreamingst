@@ -1264,16 +1264,16 @@ class LunarXService {
             atob: (s) => Buffer.from(s, 'base64').toString('binary'),
             btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
             setTimeout: () => 0,
-            clearTimeout: () => {},
+            clearTimeout: () => { },
             setInterval: () => 0,
-            clearInterval: () => {},
+            clearInterval: () => { },
             document: { currentScript: null, createElement: () => ({}), getElementById: () => null },
             navigator: { userAgent: 'Mozilla/5.0' },
             location: { href: `${origin}/anime/one-piece/1/1`, origin, hostname: new URL(origin).hostname, protocol: 'https:' },
-            localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
-            sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+            localStorage: { getItem: () => null, setItem: () => { }, removeItem: () => { } },
+            sessionStorage: { getItem: () => null, setItem: () => { }, removeItem: () => { } },
             globalThis: { TURBOPACK: [] },
-            console: { log: () => {}, warn: () => {}, error: () => {} }
+            console: { log: () => { }, warn: () => { }, error: () => { } }
           };
           sandbox.window = sandbox;
           sandbox.self = sandbox;
@@ -1315,7 +1315,7 @@ class LunarXService {
                         }
                       };
                     }
-                    if (prop === 'A') return () => {};
+                    if (prop === 'A') return () => { };
                     if (prop === 'e') return '__SLOT_AXIS__';
                     if (prop === 'Z') return '__SLOT_PITCH__';
                     if (prop === 'default') {
@@ -1326,7 +1326,7 @@ class LunarXService {
                         return { words, sigBytes: 32 };
                       };
                     }
-                    return () => {};
+                    return () => { };
                   }
                 });
               },
@@ -2198,6 +2198,7 @@ except Exception:
     }
 
     // Safety net 2: At most 1 hop of franchise/prequel fallback so unavailable entries don't cascade
+    // Skip franchise fallback when key refresh is in cooldown (returning direct embed fallback quickly)
     const numericVisitedCount = [...visitedIds].filter(v => typeof v === 'number').length;
     const keyRefreshCoolingDown = !!(this._lastFailedKeyRefreshAt && (Date.now() - this._lastFailedKeyRefreshAt < this._keyRefreshCooldownMs));
     if (numericVisitedCount <= 1 && !keyRefreshCoolingDown) try {
@@ -2240,6 +2241,23 @@ except Exception:
       }
     } catch (fallbackErr) {
       console.warn(`[LunarX] Franchise fallback error for #${id}:`, fallbackErr.message);
+    }
+
+    // Final fallback: return the LunarX web watch page for direct iframe playback (no decryption/proxy needed)
+    if (id > 0 && ep > 0 && numericVisitedCount <= 1) {
+      return {
+        success: true,
+        anilistId: id,
+        episodeNumber: ep,
+        host: 'lunarx-embed',
+        type: type,
+        streamUrl: null,
+        embedUrl: `https://lunarx.cz/anime/${id}/1/${ep}`,
+        isEmbed: true,
+        isM3U8: false,
+        subtitles: fallbackSubtitles,
+        availableHosts: ['zuna', 'yuki', 'nero', 'sora', 'loli', '3rdprovider']
+      };
     }
 
     throw new Error(`Failed to retrieve playable stream for Anime #${id} Episode #${ep}: ${lastError ? lastError.message : 'No active sources'}`);
