@@ -27,3 +27,6 @@ backend/bin/
 uploads/
 backend/uploads/
 frontend/vercel.json
+
+# Runtime-synced cipher keys (keep out of git to avoid pull conflicts)
+backend/data/lunarx_keys.json
