@@ -2,6 +2,7 @@ const express = require('express');
 const jwt = require('jsonwebtoken');
 const { PrismaClient } = require('@prisma/client');
 const { authenticate } = require('../middleware/auth');
+const discordNotifier = require('../services/discordNotifier');
 
 const router = express.Router();
 const prisma = new PrismaClient();
@@ -404,6 +405,10 @@ router.post('/completed-anime', authenticate, async (req, res) => {
       currentList.unshift(animeEntry);
     }
     saveUserCompletedAnime(req.user.id, currentList);
+    prisma.user.findUnique({
+      where: { id: req.user.id },
+      select: { id: true, email: true, username: true, avatarUrl: true, isPrivate: true }
+    }).then(u => discordNotifier.notifyAnimeCompleted(u, animeEntry)).catch(() => {});
     res.json({ success: true, anime: animeEntry, completedAnime: currentList });
   } catch (err) {
     console.error('Error marking completed anime:', err);
@@ -578,6 +583,27 @@ router.post('/history', authenticate, async (req, res) => {
       };
       saveUserWatchedEpisodes(req.user.id, watchedMap);
 
+      prisma.user.findUnique({
+        where: { id: req.user.id },
+        select: { id: true, username: true, vipRank: true, level: true, email: true }
+      }).then(u => {
+        if (!u) return;
+        discordNotifier.notifySiteActivity({
+          type: 'heartbeat',
+          sessionKey: `user:${u.id}`,
+          user: { id: u.id, username: u.username || (u.email ? u.email.split('@')[0] : `User #${u.id}`), vipRank: u.vipRank, level: u.level },
+          page: `/watch?id=${anilistIdVal}&ep=${epNumVal}`,
+          showTitle: animeHistoryItem.showTitle,
+          episodeNumber: epNumVal,
+          episodeTitle: animeHistoryItem.episodeTitle,
+          episodeId: epKey,
+          progress: floatProg,
+          duration: floatDur,
+          mediaType: 'Anime',
+          userAgent: req.headers['user-agent'],
+        });
+      }).catch(() => {});
+
       let xpResult = null;
       if (isWatchedComplete) {
         xpResult = await awardUserXpInternal(
@@ -645,6 +671,27 @@ router.post('/history', authenticate, async (req, res) => {
       lastWatchedAt: new Date().toISOString()
     };
     saveUserWatchedEpisodes(req.user.id, watchedMap);
+
+    prisma.user.findUnique({
+      where: { id: req.user.id },
+      select: { id: true, username: true, vipRank: true, level: true, email: true }
+    }).then(u => {
+      if (!u) return;
+      discordNotifier.notifySiteActivity({
+        type: 'heartbeat',
+        sessionKey: `user:${u.id}`,
+        user: { id: u.id, username: u.username || (u.email ? u.email.split('@')[0] : `User #${u.id}`), vipRank: u.vipRank, level: u.level },
+        page: `/watch?id=${episode.showId}&ep=${episode.episodeNumber}`,
+        showTitle: episode.show?.title || `Show #${episode.showId}`,
+        episodeNumber: episode.episodeNumber,
+        episodeTitle: episode.title,
+        episodeId: String(episode.id),
+        progress: floatProg,
+        duration: floatDur,
+        mediaType: 'Local',
+        userAgent: req.headers['user-agent'],
+      });
+    }).catch(() => {});
 
     let xpResult = null;
     if (isWatchedComplete) {
@@ -1113,6 +1160,7 @@ async function awardUserXpInternal(userId, requestedAmount = 10, reason = 'episo
     threshold = newLevel * 200;
   }
 
+  const prevRank = user.vipRank || 'GENIN';
   const newRank = calculateOtakuRank(newLevel, user.vipRank, user.role);
 
   const updated = await prisma.user.update({
@@ -1123,6 +1171,10 @@ async function awardUserXpInternal(userId, requestedAmount = 10, reason = 'episo
       vipRank: newRank
     }
   });
+
+  if (leveledUp || newRank !== prevRank) {
+    discordNotifier.notifyRankUp(updated, updated.level, updated.vipRank, prevRank);
+  }
 
   // Mark episode as awarded in watched_episodes
   if (epKey) {

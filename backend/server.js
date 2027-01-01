@@ -58,7 +58,10 @@ const webhooksRouter = require('./routes/webhooks');
 const commentsRouter = require('./routes/comments');
 const lunarxRouter = require('./routes/lunarx');
 const transcodeQueueManager = require('./services/TranscodeQueueManager');
+const discordNotifier = require('./services/discordNotifier');
+const { PrismaClient } = require('@prisma/client');
 const jwt = require('jsonwebtoken');
+const activityPrisma = new PrismaClient();
 const { authenticate, requireAdmin } = require('./middleware/auth');
 
 // Auto-sync any unfinished transcode tasks from DB into sequential queue
@@ -102,6 +105,66 @@ app.use('/api/user', userRouter);
 app.use('/api/admin', adminRouter);
 app.use('/api/webhooks', webhooksRouter);
 app.use('/api/comments', commentsRouter);
+
+// Lightweight live site activity endpoint (feeds private Discord #activity channel via edit-in-place)
+app.post('/api/activity/ping', express.text({ type: 'text/plain', limit: '4kb' }), async (req, res) => {
+  try {
+    let body = req.body;
+    if (typeof body === 'string') {
+      try { body = JSON.parse(body); } catch (_) { body = {}; }
+    }
+    body = body && typeof body === 'object' ? body : {};
+
+    let user = null;
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      try {
+        const decoded = jwt.verify(authHeader.split(' ')[1], process.env.JWT_SECRET || 'infinx_anime_jwt_secret_key_9981');
+        const uid = decoded.userId || decoded.id;
+        if (uid) {
+          const dbUser = await activityPrisma.user.findUnique({
+            where: { id: parseInt(uid, 10) },
+            select: { id: true, username: true, vipRank: true, level: true, email: true, isBanned: true },
+          });
+          if (dbUser && !dbUser.isBanned) {
+            user = {
+              id: dbUser.id,
+              username: dbUser.username || (dbUser.email ? dbUser.email.split('@')[0] : `User #${dbUser.id}`),
+              vipRank: dbUser.vipRank,
+              level: dbUser.level,
+            };
+          }
+        }
+      } catch (_) { }
+    }
+
+    const rawSessionId = String(body.sessionId || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
+    const sessionKey = user ? `user:${user.id}` : `guest:${rawSessionId || 'anon'}`;
+    const allowedTypes = ['visit', 'watching', 'heartbeat', 'search', 'leave'];
+    const type = allowedTypes.includes(body.event) ? body.event : 'visit';
+
+    discordNotifier.notifySiteActivity({
+      type,
+      sessionKey,
+      user,
+      page: body.page ? String(body.page).slice(0, 180) : null,
+      searchQuery: body.searchQuery ? String(body.searchQuery).slice(0, 120) : null,
+      referrer: body.referrer ? String(body.referrer).slice(0, 200) : req.headers.referer,
+      userAgent: req.headers['user-agent'],
+      showTitle: body.showTitle ? String(body.showTitle).slice(0, 120) : null,
+      episodeNumber: body.episodeNumber ? parseInt(body.episodeNumber, 10) || null : null,
+      episodeTitle: body.episodeTitle ? String(body.episodeTitle).slice(0, 120) : null,
+      episodeId: body.episodeId ? String(body.episodeId).slice(0, 60) : null,
+      progress: typeof body.progress === 'number' ? body.progress : null,
+      duration: typeof body.duration === 'number' ? body.duration : null,
+      mediaType: body.mediaType ? String(body.mediaType).slice(0, 30) : null,
+    });
+
+    res.status(204).end();
+  } catch (_) {
+    res.status(204).end();
+  }
+});
 
 const realtimeService = require('./services/RealtimeService');
 
@@ -366,6 +429,18 @@ app.use('/', express.static(frontendPath));
 // Error handling middleware (surfaces Multer and upload errors clearly)
 app.use((err, req, res, next) => {
   console.error('Unhandled Server Error:', err);
+  const errKey = (err && (err.code || err.message || 'unknown')).toString().slice(0, 40);
+  discordNotifier.notifyAlert(
+    'Unhandled Server Error',
+    `\`${req.method} ${req.originalUrl || req.url}\`\n${err ? (err.message || String(err)) : 'Unknown error'}`,
+    {
+      level: 'error',
+      dedupeKey: `express_err:${errKey}`,
+      cooldownMs: 60000,
+      pingAdmin: true,
+      fields: err && err.code ? [{ name: 'Code', value: String(err.code), inline: true }] : [],
+    }
+  );
   if (err && err.name === 'MulterError') {
     const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
     return res.status(status).json({ error: `Upload error (${err.code}): ${err.message}` });
@@ -396,6 +471,11 @@ function cleanupOldUploads() {
     const { deletedCount, freedMB } = pruneUploadRoots();
     if (deletedCount > 0) {
       console.log(`✅ Automated cleanup finished: Removed ${deletedCount} stale/orphan item(s), freed ~${freedMB} MB disk space.`);
+      discordNotifier.notifyAlert(
+        'Scheduled Upload Cleanup',
+        `Removed **${deletedCount}** stale/orphan item(s), freed ~**${freedMB} MB** disk space.`,
+        { level: 'info', dedupeKey: 'cleanup_auto', cooldownMs: 60000 }
+      );
     }
   } catch (err) {
     console.error('Error running 2-day upload cleanup job:', err.message);

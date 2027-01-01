@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const discordNotifier = require('./discordNotifier');
 let Server = null;
 try {
   Server = require('socket.io').Server;
@@ -94,6 +95,7 @@ class RealtimeService {
       if (this.io) {
         this.io.emit('chat:poll_update', this.poll);
       }
+      discordNotifier.notifyPoll(this.poll, false);
     }
     return this.poll;
   }
@@ -124,6 +126,7 @@ class RealtimeService {
     if (this.io) {
       this.io.emit('chat:message', message);
     }
+    discordNotifier.queuePublicChatMessage(message);
 
     return message;
   }
@@ -137,6 +140,9 @@ class RealtimeService {
       if (this.io) {
         this.io.emit('chat:message_deleted', { id: messageId });
       }
+      discordNotifier.notifyAudit('Public Chat Message Deleted', `Message ID: \`${messageId}\``, {
+        color: discordNotifier.COLORS.AMBER,
+      });
       return true;
     }
     return false;
@@ -220,7 +226,8 @@ class RealtimeService {
         socket.data.partyRoom = normalizedRoomId;
         socket.data.partyUser = payload.user || 'PartyGuest';
 
-        if (!this.partyRooms.has(normalizedRoomId)) {
+        const isNewRoom = !this.partyRooms.has(normalizedRoomId);
+        if (isNewRoom) {
           this.partyRooms.set(normalizedRoomId, {
             roomId: normalizedRoomId,
             showId: payload.showId || null,
@@ -245,6 +252,7 @@ class RealtimeService {
         // If room show/ep was unset or host joined, update room details
         if (payload.showId && !room.showId) room.showId = payload.showId;
         if (payload.ep && !room.ep) room.ep = Number(payload.ep);
+        discordNotifier.notifyWatchPartyState(room, isNewRoom ? 'opened' : 'update');
 
         let estimatedCurrentTime = room.currentTime || 0;
         if (room.isPlaying && room.lastSyncTimestamp) {
@@ -323,6 +331,7 @@ class RealtimeService {
           controlMode: room.controlMode,
           hostUser: room.hostUser
         });
+        discordNotifier.notifyWatchPartyState(room, 'update');
       });
 
       // Request Control from Host
@@ -366,6 +375,7 @@ class RealtimeService {
             newHost: room.hostUser,
             hostSocketId: targetSocketId
           });
+          discordNotifier.notifyWatchPartyState(room, 'update');
         }
       });
 
@@ -403,6 +413,7 @@ class RealtimeService {
           sender: socket.data.partyUser || 'Host',
           partyId: roomId
         });
+        discordNotifier.notifyWatchPartyState(room, 'update');
       });
 
       // Synchronize Playback (play, pause, seek) with Host Mode respect & Revert on unauthorized
@@ -554,7 +565,10 @@ class RealtimeService {
           }
 
           if (room.members.size === 0) {
+            discordNotifier.notifyWatchPartyState(room, 'closed');
             this.partyRooms.delete(roomId);
+          } else {
+            discordNotifier.notifyWatchPartyState(room, 'update');
           }
         }
       };

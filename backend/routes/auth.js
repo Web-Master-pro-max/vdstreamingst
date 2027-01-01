@@ -3,6 +3,7 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const { PrismaClient } = require('@prisma/client');
 const { authenticate } = require('../middleware/auth');
+const discordNotifier = require('../services/discordNotifier');
 
 const router = express.Router();
 const prisma = new PrismaClient();
@@ -46,6 +47,14 @@ router.post('/register', async (req, res) => {
     );
 
     const formattedUser = formatUserResponse(user);
+    discordNotifier.notifyAudit('New User Registered', `User **${formattedUser.username}** joined Infinx.`, {
+      color: discordNotifier.COLORS.GREEN,
+      fields: [
+        { name: 'User ID', value: String(user.id), inline: true },
+        { name: 'Email', value: discordNotifier.maskEmail(user.email), inline: true },
+        { name: 'Role', value: user.role, inline: true },
+      ],
+    });
 
     res.status(201).json({
       token,
@@ -106,9 +115,23 @@ router.post('/login', async (req, res) => {
       { expiresIn: '7d' }
     );
 
+    const formattedUser = formatUserResponse(user);
+    discordNotifier.notifySiteActivity({
+      type: 'login',
+      sessionKey: `user:${user.id}`,
+      user: {
+        id: user.id,
+        username: formattedUser.username,
+        vipRank: formattedUser.vipRank,
+        level: formattedUser.level,
+      },
+      page: '/login.html',
+      userAgent: req.headers['user-agent'],
+    });
+
     res.json({
       token,
-      user: formatUserResponse(user),
+      user: formattedUser,
     });
   } catch (error) {
     console.error('Login error:', error);

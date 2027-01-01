@@ -1,6 +1,7 @@
 const express = require('express');
 const crypto = require('crypto');
 const { PrismaClient } = require('@prisma/client');
+const discordNotifier = require('../services/discordNotifier');
 
 const router = express.Router();
 const prisma = new PrismaClient();
@@ -106,6 +107,23 @@ router.post('/transcode-status', async (req, res) => {
       } else {
         throw dbErr;
       }
+    }
+
+    const showInfo = await prisma.show.findUnique({ where: { id: episode.showId } }).catch(() => null);
+    discordNotifier.notifyTranscodeUpdate({
+      episodeId: episode.id,
+      showId: episode.showId,
+      showTitle: showInfo?.title,
+      episodeNumber: episode.episodeNumber,
+      status,
+      storageType: storageType || (episode.videoUrl && episode.videoUrl.startsWith('/uploads') ? 'local' : 's3'),
+      videoUrl: episode.videoUrl,
+      stageDetails: episode.stageDetails,
+      error,
+      source: 'worker-webhook',
+    });
+    if (status === 'COMPLETED') {
+      discordNotifier.notifyEpisodeReleased(episode, showInfo);
     }
 
     res.json({ success: true, message: 'Status updated successfully.', episode });

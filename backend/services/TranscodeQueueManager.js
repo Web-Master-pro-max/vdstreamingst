@@ -4,6 +4,7 @@ const fs = require('fs');
 const { PrismaClient } = require('@prisma/client');
 const { getUploadsDir, getAllUploadRoots, normalizePlatformPath } = require('../s3');
 const redis = require('../redis');
+const discordNotifier = require('./discordNotifier');
 const prisma = new PrismaClient();
 
 async function updateEpisodeWithRetry(episodeId, data, retries = 3) {
@@ -111,6 +112,14 @@ class TranscodeQueueManager {
     this.isPaused = false;
     this.queue.push(formattedJob);
     console.log(`[QueueManager] 📥 Enqueued Episode ${episodeId} for Show ${showId}. Total in queue: ${this.queue.length}`);
+    discordNotifier.notifyTranscodeUpdate({
+      episodeId,
+      showId,
+      status: 'PENDING',
+      storageType: formattedJob.storageType || process.env.STORAGE_TYPE || 'local',
+      note: `Queued (#${this.queue.length} in line)`,
+      source: 'queue',
+    });
 
     this.processNext();
   }
@@ -151,6 +160,14 @@ class TranscodeQueueManager {
           }
         });
       } catch (e) { }
+      discordNotifier.notifyTranscodeUpdate({
+        episodeId,
+        showId,
+        status: 'FAILED',
+        storageType: storageType || process.env.STORAGE_TYPE || 'local',
+        error: `Raw video file not found on disk: ${rawVideoPath}`,
+        source: 'queue',
+      });
       this.finishCurrentJob();
       return;
     }
@@ -174,6 +191,14 @@ class TranscodeQueueManager {
     } catch (err) {
       console.error(`[QueueManager] Failed to set PROCESSING status for Episode ${episodeId}:`, err.message);
     }
+    discordNotifier.notifyTranscodeUpdate({
+      episodeId,
+      showId,
+      status: 'PROCESSING',
+      storageType: effectiveStorageType,
+      note: 'Started transcoding pipeline',
+      source: 'queue',
+    });
 
     const pythonExecutable = getPythonExecutable();
     const scriptPath = path.join(__dirname, '../../worker/converter_helper.py');
@@ -235,6 +260,14 @@ class TranscodeQueueManager {
               }
             });
           } catch (e) { }
+          discordNotifier.notifyTranscodeUpdate({
+            episodeId,
+            showId,
+            status: 'FAILED',
+            storageType: effectiveStorageType,
+            error: `Transcode exceeded configured timeout of ${timeoutHours} hours`,
+            source: 'watchdog',
+          });
           this.finishCurrentJob();
         }, timeoutMs);
       } else {
@@ -264,6 +297,14 @@ class TranscodeQueueManager {
               }
             });
           } catch (e) { }
+          discordNotifier.notifyTranscodeUpdate({
+            episodeId,
+            showId,
+            status: 'FAILED',
+            storageType: effectiveStorageType,
+            error: 'Transcoder produced no output for 30 minutes (hung process terminated)',
+            source: 'watchdog',
+          });
           this.finishCurrentJob();
         }, INACTIVITY_LIMIT_MS);
       };
@@ -298,35 +339,53 @@ class TranscodeQueueManager {
             const pct = parseFloat(transcodeMatch[1]);
             let spd = transcodeMatch[2] ? transcodeMatch[2].trim() : 'Processing';
             if (spd.endsWith(')')) spd = spd.slice(0, -1);
+            const progStage = JSON.stringify({
+              storageType: effectiveStorageType,
+              uploadServer: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' },
+              transcoding: { percent: pct, speed: spd, eta: 0, status: 'PROCESSING' },
+              uploadS3: { percent: 0, speed: '0 MB/s', eta: 0, status: 'PENDING' }
+            });
             prisma.episode.update({
               where: { id: episodeId },
               data: {
                 transcodeStatus: 'PROCESSING',
-                stageDetails: JSON.stringify({
-                  storageType: effectiveStorageType,
-                  uploadServer: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' },
-                  transcoding: { percent: pct, speed: spd, eta: 0, status: 'PROCESSING' },
-                  uploadS3: { percent: 0, speed: '0 MB/s', eta: 0, status: 'PENDING' }
-                })
+                stageDetails: progStage
               }
             }).catch(() => { });
+            discordNotifier.notifyTranscodeUpdate({
+              episodeId,
+              showId,
+              status: 'PROCESSING',
+              storageType: effectiveStorageType,
+              stageDetails: progStage,
+              source: 'queue',
+            });
           } else if (uploadMatch && (now - lastProgressUpdateTime > 2500)) {
             lastProgressUpdateTime = now;
             const pct = parseFloat(uploadMatch[1]);
             let spd = uploadMatch[2] ? uploadMatch[2].trim() : 'Uploading';
             if (spd.endsWith(')')) spd = spd.slice(0, -1);
+            const upStage = JSON.stringify({
+              storageType: effectiveStorageType,
+              uploadServer: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' },
+              transcoding: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' },
+              uploadS3: { percent: pct, speed: spd, eta: 0, status: 'PROCESSING' }
+            });
             prisma.episode.update({
               where: { id: episodeId },
               data: {
                 transcodeStatus: 'PROCESSING',
-                stageDetails: JSON.stringify({
-                  storageType: effectiveStorageType,
-                  uploadServer: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' },
-                  transcoding: { percent: 100, speed: 'Done', eta: 0, status: 'COMPLETED' },
-                  uploadS3: { percent: pct, speed: spd, eta: 0, status: 'PROCESSING' }
-                })
+                stageDetails: upStage
               }
             }).catch(() => { });
+            discordNotifier.notifyTranscodeUpdate({
+              episodeId,
+              showId,
+              status: 'PROCESSING',
+              storageType: effectiveStorageType,
+              stageDetails: upStage,
+              source: 'queue',
+            });
           }
         });
       });
@@ -347,6 +406,14 @@ class TranscodeQueueManager {
             data: { transcodeStatus: 'FAILED' }
           });
         } catch (e) { }
+        discordNotifier.notifyTranscodeUpdate({
+          episodeId,
+          showId,
+          status: 'FAILED',
+          storageType: effectiveStorageType,
+          error: err.message || String(err),
+          source: 'queue',
+        });
         this.finishCurrentJob();
       });
 
@@ -377,6 +444,14 @@ class TranscodeQueueManager {
               });
             }
           } catch (e) { }
+          discordNotifier.notifyTranscodeUpdate({
+            episodeId,
+            showId,
+            status: 'CANCELLED',
+            storageType: effectiveStorageType,
+            note: `Process stopped (${signal})`,
+            source: 'queue',
+          });
           this.finishCurrentJob();
           return;
         }
@@ -435,6 +510,22 @@ class TranscodeQueueManager {
           } catch (e) {
             console.error(`Error updating completed status for Ep ${episodeId}:`, e.message);
           }
+          prisma.episode.findUnique({ where: { id: episodeId }, include: { show: true } })
+            .then(epRec => {
+              const showObj = epRec?.show || null;
+              discordNotifier.notifyTranscodeUpdate({
+                episodeId,
+                showId,
+                showTitle: showObj?.title,
+                episodeNumber: epRec?.episodeNumber,
+                status: 'COMPLETED',
+                storageType: effectiveStorageType,
+                videoUrl: playbackUrl,
+                source: 'queue',
+              });
+              if (epRec) discordNotifier.notifyEpisodeReleased(epRec, showObj);
+            })
+            .catch(() => { });
           this.finishCurrentJob();
           return;
         }
@@ -473,6 +564,15 @@ class TranscodeQueueManager {
             stageDetails: JSON.stringify(stageObj)
           });
         } catch (e) { }
+        discordNotifier.notifyTranscodeUpdate({
+          episodeId,
+          showId,
+          status: 'FAILED',
+          storageType: effectiveStorageType,
+          stageDetails: JSON.stringify(stageObj),
+          error: (stderrData || lastErr).slice(-15000),
+          source: 'queue',
+        });
 
         this.finishCurrentJob();
       });
@@ -488,6 +588,14 @@ class TranscodeQueueManager {
           })
         });
       } catch (e) { }
+      discordNotifier.notifyTranscodeUpdate({
+        episodeId,
+        showId,
+        status: 'FAILED',
+        storageType: effectiveStorageType,
+        error: spawnErr.message || String(spawnErr),
+        source: 'queue',
+      });
       this.finishCurrentJob();
     }
   }
@@ -510,6 +618,7 @@ class TranscodeQueueManager {
         });
       } catch (e) { }
       console.log(`⏸️ [QueueManager] Paused active transcoding for Episode ${episodeId}`);
+      discordNotifier.notifyTranscodeUpdate({ episodeId, status: 'PAUSED', note: 'Paused by admin', source: 'admin' });
       return { success: true, message: `Episode ${episodeId} transcoding paused.` };
     }
 
@@ -545,6 +654,7 @@ class TranscodeQueueManager {
         });
       } catch (e) { }
       console.log(`▶️ [QueueManager] Resumed active transcoding for Episode ${episodeId}`);
+      discordNotifier.notifyTranscodeUpdate({ episodeId, status: 'PROCESSING', note: 'Resumed by admin', source: 'admin' });
       return { success: true, message: `Episode ${episodeId} transcoding resumed.` };
     }
 
@@ -592,6 +702,7 @@ class TranscodeQueueManager {
           data: { transcodeStatus: 'CANCELLED' }
         });
       } catch (e) { }
+      discordNotifier.notifyTranscodeUpdate({ episodeId, status: 'CANCELLED', note: 'Stopped by admin', source: 'admin' });
       return { success: true, message: `Stopped transcoding process for Episode ${episodeId}.` };
     }
 
@@ -605,6 +716,7 @@ class TranscodeQueueManager {
         });
       } catch (e) { }
       console.log(`⏹️ [QueueManager] Removed Episode ${episodeId} from pending queue.`);
+      discordNotifier.notifyTranscodeUpdate({ episodeId, status: 'CANCELLED', note: 'Removed from queue by admin', source: 'admin' });
       return { success: true, message: `Episode ${episodeId} removed from transcoding queue.` };
     }
 
@@ -626,6 +738,9 @@ class TranscodeQueueManager {
         where: { id: episodeId }
       });
       console.log(`🗑️ [QueueManager] Deleted Episode ${episodeId} from database.`);
+      discordNotifier.notifyAudit('Transcode Task & Episode Deleted', `Deleted Episode #${episodeId} from DB and queue.`, {
+        color: discordNotifier.COLORS.RED,
+      });
       return { success: true, message: `Episode ${episodeId} and its transcoding job deleted.` };
     } catch (err) {
       console.error(`Error deleting episode ${episodeId}:`, err.message);

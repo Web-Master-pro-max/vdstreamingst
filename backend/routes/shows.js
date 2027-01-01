@@ -2,10 +2,35 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 const { PrismaClient } = require('@prisma/client');
+const jwt = require('jsonwebtoken');
 const { getAllUploadRoots } = require('../s3');
+const discordNotifier = require('../services/discordNotifier');
 
 const router = express.Router();
 const prisma = new PrismaClient();
+
+async function getOptionalViewer(req) {
+  try {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+    const decoded = jwt.verify(authHeader.split(' ')[1], process.env.JWT_SECRET || 'infinx_anime_jwt_secret_key_9981');
+    const uid = decoded.userId || decoded.id;
+    if (!uid) return null;
+    const u = await prisma.user.findUnique({
+      where: { id: parseInt(uid, 10) },
+      select: { id: true, username: true, vipRank: true, level: true, email: true, isBanned: true },
+    });
+    if (!u || u.isBanned) return null;
+    return {
+      id: u.id,
+      username: u.username || (u.email ? u.email.split('@')[0] : `User #${u.id}`),
+      vipRank: u.vipRank,
+      level: u.level,
+    };
+  } catch (_) {
+    return null;
+  }
+}
 
 // Get all shows
 router.get('/', async (req, res) => {
@@ -346,6 +371,21 @@ router.post('/episode/view', async (req, res) => {
             data: { views: { increment: 1 } }
           }).catch(() => {});
         }
+        getOptionalViewer(req).then(viewer => {
+          if (!viewer) return;
+          discordNotifier.notifySiteActivity({
+            type: 'watching',
+            sessionKey: `user:${viewer.id}`,
+            user: viewer,
+            page: `/watch?id=${ep.showId}&ep=${ep.episodeNumber}`,
+            showTitle: ep.show?.title || `Show #${ep.showId}`,
+            episodeNumber: ep.episodeNumber,
+            episodeTitle: ep.title,
+            episodeId: String(ep.id),
+            mediaType: 'Local',
+            userAgent: req.headers['user-agent'],
+          });
+        }).catch(() => {});
         return res.json({ success: true, views: ep.views });
       } catch (e) {
         // Fall back to anime store
@@ -372,6 +412,21 @@ router.post('/episode/view', async (req, res) => {
     }
 
     saveAnimeViewsStore(store);
+
+    getOptionalViewer(req).then(viewer => {
+      if (!viewer) return;
+      discordNotifier.notifySiteActivity({
+        type: 'watching',
+        sessionKey: `user:${viewer.id}`,
+        user: viewer,
+        page: `/watch?id=${anilistIdVal}&ep=${epNumVal}`,
+        showTitle: req.body.showTitle || `Anime #${anilistIdVal}`,
+        episodeNumber: epNumVal,
+        episodeId: epKey,
+        mediaType: 'Anime',
+        userAgent: req.headers['user-agent'],
+      });
+    }).catch(() => {});
 
     res.json({
       success: true,

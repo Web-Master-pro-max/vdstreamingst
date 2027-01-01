@@ -15,6 +15,7 @@ const {
 } = require('../s3');
 const { authenticate, requireAdmin } = require('../middleware/auth');
 const transcodeQueueManager = require('../services/TranscodeQueueManager');
+const discordNotifier = require('../services/discordNotifier');
 const redis = require('../redis');
 
 const router = express.Router();
@@ -40,6 +41,11 @@ function ensureDiskSpaceOrReject(res, targetDir, requiredBytes, cleanupFilePath 
   if (!disk.sufficient) {
     if (cleanupFilePath) safeUnlink(cleanupFilePath);
     const reqGB = (requiredBytes / (1024 ** 3)).toFixed(2);
+    discordNotifier.notifyAlert(
+      'Insufficient Disk Space (HTTP 507)',
+      `Rejected upload into \`${targetDir}\`.\nAvailable: **${disk.availableGB} GB** | Required: ~**${reqGB} GB**`,
+      { level: 'error', dedupeKey: 'disk_507', cooldownMs: 5 * 60 * 1000, pingAdmin: true }
+    );
     res.status(507).json({
       error: `Insufficient server disk space (${disk.availableGB} GB free, need ~${reqGB} GB). Please clean old uploads or expand storage.`
     });
@@ -208,6 +214,7 @@ router.post('/shows', authenticate, requireAdmin, imageUpload.fields([{ name: 'p
       }
     });
 
+    discordNotifier.notifyNewShow(show);
     res.status(201).json(show);
   } catch (error) {
     console.error('Error creating show:', error);
@@ -628,6 +635,19 @@ router.get('/tasks', authenticate, requireAdmin, async (req, res) => {
               stageDetails: completedStageDetails
             }
           }).catch(e => console.warn(`[Tasks Auto-Heal] Ep #${ep.id}:`, e.message));
+          discordNotifier.notifyTranscodeUpdate({
+            episodeId: ep.id,
+            showId: ep.showId,
+            showTitle: ep.show?.title,
+            episodeNumber: ep.episodeNumber,
+            status: 'COMPLETED',
+            storageType: 'local',
+            videoUrl: resolvedUrl,
+            stageDetails: completedStageDetails,
+            note: 'Auto-healed orphaned episode (master.m3u8 found on disk)',
+            source: 'auto-heal',
+          });
+          discordNotifier.notifyEpisodeReleased(ep, ep.show);
         }
       }
     }
@@ -701,6 +721,20 @@ router.post('/tasks/:id/complete', authenticate, requireAdmin, async (req, res) 
         throw err;
       }
     }
+
+    discordNotifier.notifyTranscodeUpdate({
+      episodeId: updated.id,
+      showId: updated.showId,
+      showTitle: episode.show?.title,
+      episodeNumber: updated.episodeNumber,
+      status: 'COMPLETED',
+      storageType: isS3 ? 's3' : 'local',
+      videoUrl: updated.videoUrl,
+      stageDetails: updated.stageDetails,
+      note: 'Force-completed by admin',
+      source: 'admin',
+    });
+    discordNotifier.notifyEpisodeReleased(updated, episode.show);
 
     res.json({ success: true, message: 'Episode marked as COMPLETED successfully.', episode: updated });
   } catch (error) {
@@ -812,6 +846,12 @@ router.post('/tasks/:id/retry', authenticate, requireAdmin, async (req, res) => 
       });
     }
 
+    discordNotifier.notifyAudit(
+      'Transcode Task Retried',
+      `Retrying **${episode.show ? episode.show.title : `Show #${episode.showId}`}** — Ep ${episode.episodeNumber} (#${episode.id}).`,
+      { color: discordNotifier.COLORS.AMBER }
+    );
+
     return res.json({
       message: 'Transcode task queued for retry.',
       episode: updatedEpisode
@@ -882,6 +922,11 @@ router.delete('/shows/:id', authenticate, requireAdmin, async (req, res) => {
       where: { id: showId }
     });
 
+    discordNotifier.notifyAudit('Show Deleted', `Show #${showId} and all its episodes were deleted.`, {
+      color: discordNotifier.COLORS.RED,
+      fields: [{ name: 'Admin', value: `User #${req.user.id}`, inline: true }],
+    });
+
     res.json({ message: 'Show and all its episodes deleted successfully.' });
   } catch (error) {
     console.error('Error deleting show:', error);
@@ -930,6 +975,10 @@ router.post('/episodes/manual', authenticate, requireAdmin, async (req, res) => 
       }
     });
 
+    if (status === 'COMPLETED' || effectiveVideoUrl) {
+      discordNotifier.notifyEpisodeReleased(episode, show);
+    }
+
     res.status(201).json({ message: 'Episode created manually successfully.', episode });
   } catch (error) {
     console.error('Error creating episode manually:', error);
@@ -946,6 +995,11 @@ router.post('/clean-uploads', authenticate, requireAdmin, (req, res) => {
     }
 
     const { deletedCount, freedMB } = pruneUploadRoots();
+    discordNotifier.notifyAlert(
+      'Manual Upload Cleanup',
+      `Removed **${deletedCount}** stale/orphan item(s), freed ~**${freedMB} MB** disk space.`,
+      { level: 'info' }
+    );
     return res.json({
       message: `Storage cleanup complete. Removed ${deletedCount} stale/orphan item(s), freed ~${freedMB} MB.`,
       deletedCount,
@@ -964,6 +1018,11 @@ router.delete('/episodes/:id', authenticate, requireAdmin, async (req, res) => {
 
     await prisma.episode.delete({
       where: { id: episodeId }
+    });
+
+    discordNotifier.notifyAudit('Episode Deleted', `Episode #${episodeId} was deleted.`, {
+      color: discordNotifier.COLORS.RED,
+      fields: [{ name: 'Admin', value: `User #${req.user.id}`, inline: true }],
     });
 
     res.json({ message: 'Episode deleted successfully.' });
@@ -1154,6 +1213,10 @@ router.post(['/banners', '/shows/banners'], authenticate, requireAdmin, imageUpl
     banners = normalizeSpotlightBannerOrder(banners);
     saveStoredBanners(banners);
 
+    if (bannerData.isSpotlight && banners.length > 0 && banners[0].id === bannerData.id) {
+      discordNotifier.notifySpotlightBanner(banners[0]);
+    }
+
     // If local show, sync with Prisma
     if (type === 'show' && showId) {
       try {
@@ -1217,6 +1280,10 @@ router.post(['/banners/:id/spotlight', '/shows/banners/:id/spotlight'], authenti
 
     banners = normalizeSpotlightBannerOrder(banners);
     saveStoredBanners(banners);
+
+    if (banners.length > 0) {
+      discordNotifier.notifySpotlightBanner(banners[0]);
+    }
 
     res.json({ message: 'Banner is now reserved as the Spotlight banner (Slide #1)', banners });
   } catch (error) {
@@ -1371,6 +1438,14 @@ router.post('/users', authenticate, requireAdmin, async (req, res) => {
         isBanned: isBanned === 'true' || isBanned === true
       }
     });
+    discordNotifier.notifyAudit('Admin Created User', `Created user #${user.id} (${discordNotifier.maskEmail(user.email)}).`, {
+      color: discordNotifier.COLORS.CYAN,
+      fields: [
+        { name: 'Role', value: user.role, inline: true },
+        { name: 'Banned', value: String(user.isBanned), inline: true },
+        { name: 'By Admin', value: `User #${req.user.id}`, inline: true },
+      ],
+    });
     res.status(201).json({ id: user.id, email: user.email, role: user.role, isBanned: user.isBanned });
   } catch (error) {
     console.error('Error creating user:', error);
@@ -1400,6 +1475,18 @@ router.put('/users/:id', authenticate, requireAdmin, async (req, res) => {
       where: { id: userId },
       data
     });
+    discordNotifier.notifyAudit(
+      user.isBanned ? 'Admin Updated User (Banned)' : 'Admin Updated User',
+      `Updated user **${user.username || `#${user.id}`}** (${discordNotifier.maskEmail(user.email)}).`,
+      {
+        color: user.isBanned ? discordNotifier.COLORS.RED : discordNotifier.COLORS.AMBER,
+        fields: [
+          { name: 'Role', value: user.role, inline: true },
+          { name: 'Rank', value: `${user.vipRank} (Lv ${user.level})`, inline: true },
+          { name: 'By Admin', value: `User #${req.user.id}`, inline: true },
+        ],
+      }
+    );
     res.json({
       id: user.id,
       email: user.email,
@@ -1424,6 +1511,10 @@ router.delete('/users/:id', authenticate, requireAdmin, async (req, res) => {
       return res.status(400).json({ error: 'You cannot delete your own admin account.' });
     }
     await prisma.user.delete({ where: { id: userId } });
+    discordNotifier.notifyAudit('Admin Deleted User', `Deleted user #${userId}.`, {
+      color: discordNotifier.COLORS.RED,
+      fields: [{ name: 'By Admin', value: `User #${req.user.id}`, inline: true }],
+    });
     res.json({ message: 'User deleted successfully.' });
   } catch (error) {
     console.error('Error deleting user:', error);
@@ -1593,6 +1684,32 @@ router.put('/shows/:id', authenticate, requireAdmin, imageUpload.fields([{ name:
   } catch (error) {
     console.error('Error updating show:', error);
     res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
+// GET /api/admin/discord/status - Check configured Discord webhook channels (never exposes secret URLs)
+router.get('/discord/status', authenticate, requireAdmin, (req, res) => {
+  res.json({ channels: discordNotifier.getChannelStatus() });
+});
+
+// POST /api/admin/discord/test - Send test messages to all configured Discord webhook channels
+router.post('/discord/test', authenticate, requireAdmin, async (req, res) => {
+  try {
+    const results = await discordNotifier.sendChannelTestMessages();
+    res.json({ success: true, results });
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Failed to send test webhook messages.' });
+  }
+});
+
+// POST /api/admin/discord/announce-apk - Broadcast a new Android APK release to #releases
+router.post('/discord/announce-apk', authenticate, requireAdmin, async (req, res) => {
+  try {
+    const { version, notes, downloadUrl } = req.body || {};
+    const result = await discordNotifier.notifyApkRelease({ version, notes, downloadUrl });
+    res.json({ success: Boolean(result && result.ok), result });
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Failed to announce APK release.' });
   }
 });
 

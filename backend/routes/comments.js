@@ -4,6 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const { PrismaClient } = require('@prisma/client');
 const { authenticate, requireAdmin } = require('../middleware/auth');
+const discordNotifier = require('../services/discordNotifier');
 
 const router = express.Router();
 const prisma = new PrismaClient();
@@ -205,6 +206,19 @@ router.post('/episode/:episodeId', authenticate, async (req, res) => {
         }
       });
 
+      discordNotifier.notifyAudit(
+        parsedParentId ? 'New Comment Reply' : 'New Episode Comment',
+        content.trim(),
+        {
+          color: discordNotifier.COLORS.CYAN,
+          fields: [
+            { name: 'Author', value: comment.user?.username || `User #${req.user.id}`, inline: true },
+            { name: 'Episode', value: `DB #${dbEpisode.id}`, inline: true },
+            { name: 'Comment ID', value: String(comment.id), inline: true },
+          ],
+        }
+      );
+
       return res.status(201).json({
         ...comment,
         likesCount: 0,
@@ -240,6 +254,19 @@ router.post('/episode/:episodeId', authenticate, async (req, res) => {
 
     store[rawEpId].push(newComment);
     saveAnimeCommentsStore(store);
+
+    discordNotifier.notifyAudit(
+      parsedParentId ? 'New Anime Reply' : 'New Anime Comment',
+      newComment.content,
+      {
+        color: discordNotifier.COLORS.CYAN,
+        fields: [
+          { name: 'Author', value: newComment.user.username, inline: true },
+          { name: 'Episode Key', value: rawEpId, inline: true },
+          { name: 'Comment ID', value: String(commentId), inline: true },
+        ],
+      }
+    );
 
     res.status(201).json({
       ...newComment,
@@ -349,6 +376,18 @@ async function handlePinComment(req, res) {
         match.isPinned = !match.isPinned;
         match.updatedAt = new Date().toISOString();
         saveAnimeCommentsStore(store);
+        discordNotifier.notifyAudit(
+          match.isPinned ? 'Comment Pinned' : 'Comment Unpinned',
+          match.content,
+          {
+            color: discordNotifier.COLORS.AMBER,
+            fields: [
+              { name: 'By Admin', value: `User #${req.user.id}`, inline: true },
+              { name: 'Episode Key', value: epKey, inline: true },
+              { name: 'Comment ID', value: String(commentId), inline: true },
+            ],
+          }
+        );
         const likesArr = Array.isArray(match.likes) ? match.likes : [];
         return res.json({
           ...match,
@@ -380,6 +419,19 @@ async function handlePinComment(req, res) {
 
     const isLiked = updated.likes.some(like => like.userId === req.user.id);
     const { likes, ...commentData } = updated;
+
+    discordNotifier.notifyAudit(
+      updated.isPinned ? 'Comment Pinned' : 'Comment Unpinned',
+      updated.content,
+      {
+        color: discordNotifier.COLORS.AMBER,
+        fields: [
+          { name: 'By Admin', value: `User #${req.user.id}`, inline: true },
+          { name: 'Episode', value: `DB #${updated.episodeId}`, inline: true },
+          { name: 'Comment ID', value: String(commentId), inline: true },
+        ],
+      }
+    );
 
     res.json({
       ...commentData,
@@ -416,6 +468,12 @@ router.delete('/:commentId', authenticate, async (req, res) => {
         // Remove comment and any replies referencing this parentId
         store[epKey] = store[epKey].filter(c => c.id !== commentId && c.parentId !== commentId);
         saveAnimeCommentsStore(store);
+        discordNotifier.notifyAudit('Comment Deleted', `Comment #${commentId} removed from \`${epKey}\`.`, {
+          color: discordNotifier.COLORS.RED,
+          fields: [
+            { name: 'Deleted By', value: `User #${req.user.id} (${req.user.role})`, inline: true },
+          ],
+        });
         return res.json({ success: true, message: 'Comment deleted successfully.', commentId });
       }
     }
@@ -435,6 +493,13 @@ router.delete('/:commentId', authenticate, async (req, res) => {
 
     await prisma.comment.delete({
       where: { id: commentId }
+    });
+
+    discordNotifier.notifyAudit('Comment Deleted', `DB Comment #${commentId} removed from Episode #${comment.episodeId}.`, {
+      color: discordNotifier.COLORS.RED,
+      fields: [
+        { name: 'Deleted By', value: `User #${req.user.id} (${req.user.role})`, inline: true },
+      ],
     });
 
     res.json({ success: true, message: 'Comment deleted successfully.', commentId });

@@ -879,6 +879,73 @@
     if (!document.querySelector('.modal.active') && !document.querySelector('.mobile-drawer.active')) {
       document.body.style.overflow = '';
     }
+
+    initLiveActivityTracker();
+  }
+
+  // Lightweight live activity beacon for private admin monitoring (never blocks UI)
+  function initLiveActivityTracker() {
+    if (window.__infinxActivityTracked) return;
+    window.__infinxActivityTracked = true;
+    try {
+      let sid = sessionStorage.getItem('infinx_sid');
+      if (!sid) {
+        sid = Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+        sessionStorage.setItem('infinx_sid', sid);
+      }
+
+      const saved = (localStorage.getItem('infinx_server_url') || '').replace(/\/$/, '');
+      const isHttps = window.location.protocol === 'https:';
+      const safeSaved = (isHttps && saved.startsWith('http://')) ? '' : (saved.startsWith('file:') ? '' : saved);
+      const isLocalFrontendPort = ['5000', '5500', '3000', '5173'].includes(window.location.port);
+      const origin = isHttps
+        ? safeSaved
+        : (isLocalFrontendPort ? (saved || 'http://localhost:8000') : ((window.location.protocol === 'file:' || window.location.origin === 'null') ? safeSaved : ''));
+      const pingUrl = `${origin}/api/activity/ping`;
+
+      const params = new URLSearchParams(window.location.search || '');
+      ['token', 'auth', 'jwt'].forEach(k => params.delete(k));
+      const cleanQs = params.toString();
+      const page = `${window.location.pathname || '/'}${cleanQs ? `?${cleanQs}` : ''}`;
+      const searchQuery = params.get('search') || params.get('q') || null;
+      const isWatchPage = page.toLowerCase().includes('/watch') || page.toLowerCase().includes('/video-player');
+      const token = localStorage.getItem('infinx_token');
+
+      const sendPing = (eventName, extra) => {
+        const headers = { 'Content-Type': 'application/json' };
+        if (token) headers.Authorization = `Bearer ${token}`;
+        const payload = Object.assign({
+          event: eventName,
+          sessionId: sid,
+          page,
+          searchQuery,
+          referrer: document.referrer || ''
+        }, extra || {});
+        fetch(pingUrl, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+          keepalive: true
+        }).catch(() => { });
+      };
+
+      if (searchQuery) {
+        sendPing('search');
+      } else if (isWatchPage) {
+        const epNum = parseInt(params.get('ep') || '1', 10) || 1;
+        const showId = params.get('id') || '';
+        sendPing('watching', {
+          episodeNumber: epNum,
+          showTitle: (document.title || '').replace(/\s*[-|•].*$/, '').trim() || (showId ? `ID ${showId}` : null)
+        });
+      } else {
+        sendPing('visit');
+      }
+
+      window.addEventListener('pagehide', () => {
+        sendPing('leave');
+      });
+    } catch (_) { }
   }
 
   // Listen for storage events (login/logout from other tabs/modals)

@@ -5,6 +5,7 @@ const crypto = require('crypto');
 const router = express.Router();
 const lunarx = require('../services/lunarx');
 const { encryptStreamToken, decryptStreamToken } = require('../services/StreamSecurity');
+const discordNotifier = require('../services/discordNotifier');
 
 // Short-lived registry for Master M3U8 URLs so child playlists with 120s upstream JWTs can self-refresh seamlessly
 const masterRegistry = new Map();
@@ -136,6 +137,11 @@ router.get('/seasons/:anilistId', async (req, res) => {
 router.get('/keys/sync', async (req, res) => {
   try {
     const keys = await lunarx.getDecryptionKeys(null, true);
+    discordNotifier.notifyAlert(
+      'LunarX Decryption Keys Synced',
+      `Keys refreshed from remote source.\naxis: \`${discordNotifier.summarizeSecret(keys?.axis)}\`\npitch: \`${discordNotifier.summarizeSecret(keys?.pitch)}\``,
+      { level: 'info', dedupeKey: 'lunarx_keys_sync', cooldownMs: 5 * 60 * 1000 }
+    );
     res.json({ success: true, keys, source: 'synced' });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -151,6 +157,11 @@ router.post('/keys', (req, res) => {
   lunarx.pitch = pitch;
   lunarx.globalKeys = { axis, pitch, timestamp: Date.now() };
   lunarx.saveKeysToDisk(axis, pitch);
+  discordNotifier.notifyAlert(
+    'LunarX Decryption Keys Updated',
+    `Keys were updated manually via \`POST /keys\`.\naxis: \`${discordNotifier.summarizeSecret(axis)}\`\npitch: \`${discordNotifier.summarizeSecret(pitch)}\``,
+    { level: 'info' }
+  );
   res.json({ success: true, message: 'Keys updated' });
 });
 
@@ -165,6 +176,11 @@ router.get(['/stream/:anilistId/:epNum', '/watch/:anilistId/:epNum'], async (req
     res.json(stream);
   } catch (err) {
     console.error(`LunarX /stream/${req.params.anilistId}/${req.params.epNum} error:`, err);
+    discordNotifier.notifyAlert(
+      'LunarX Stream Lookup Failed',
+      `AniList \`${req.params.anilistId}\` Ep \`${req.params.epNum}\` (${req.query.host || 'zuna'} / ${req.query.type || 'sub'})\nError: \`${err.message}\``,
+      { level: 'warn', dedupeKey: `lunarx_stream:${req.params.anilistId}`, cooldownMs: 5 * 60 * 1000 }
+    );
     res.status(500).json({ error: err.message || 'Failed to fetch playable stream' });
   }
 });
@@ -748,6 +764,11 @@ router.get(['/hls/live.m3u8', '/proxy/m3u8', '/proxy/playlist.m3u8'], async (req
     });
   } catch (err) {
     console.error('M3U8 proxy error:', err.message);
+    discordNotifier.notifyAlert(
+      'LunarX M3U8 Proxy Error',
+      `Error: \`${err.message}\``,
+      { level: 'warn', dedupeKey: 'lunarx_m3u8_fail', cooldownMs: 5 * 60 * 1000 }
+    );
     if (!res.headersSent) res.status(502).send('Failed to fetch M3U8 stream');
   }
 });
@@ -849,6 +870,11 @@ router.get(['/hls/segment.ts', '/proxy/segment'], async (req, res) => {
       res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
 
       if (!keyBuf) {
+        discordNotifier.notifyAlert(
+          'AES-128 Key Fetch Failed',
+          `All vault candidates failed to return a valid 16-byte encryption key.`,
+          { level: 'error', dedupeKey: 'lunarx_key_fail', cooldownMs: 5 * 60 * 1000 }
+        );
         res.setHeader('Cache-Control', 'no-store');
         return res.status(502).send('Failed to fetch valid encryption key');
       }
@@ -905,6 +931,11 @@ router.get(['/hls/segment.ts', '/proxy/segment'], async (req, res) => {
     upstreamRes.pipe(res);
   } catch (err) {
     console.error('Segment proxy error:', err.message);
+    discordNotifier.notifyAlert(
+      'LunarX Segment Proxy Error',
+      `Error: \`${err.message}\``,
+      { level: 'warn', dedupeKey: 'lunarx_seg_fail', cooldownMs: 5 * 60 * 1000 }
+    );
     if (!res.headersSent) res.status(502).send('Segment fetch error');
   }
 });

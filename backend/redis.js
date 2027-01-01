@@ -1,5 +1,6 @@
 const Redis = require('ioredis');
 const fs = require('fs');
+const discordNotifier = require('./services/discordNotifier');
 
 let lastRedisErrorTime = 0;
 const inDocker = fs.existsSync('/.dockerenv');
@@ -26,6 +27,11 @@ redis.on('error', (err) => {
   if (now - lastRedisErrorTime > 60000) {
     console.warn(`[Redis Notice] Redis is not reachable at ${redisUrl} (${err.message}). Native sequential transcode manager is actively running.`);
     lastRedisErrorTime = now;
+    discordNotifier.notifyAlert(
+      'Redis Unreachable',
+      `Falling back to native sequential transcode manager.\nError: \`${err.message}\``,
+      { level: 'warn', dedupeKey: 'redis_down', cooldownMs: 10 * 60 * 1000 }
+    );
   }
 });
 
